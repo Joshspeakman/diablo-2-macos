@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include "crash_log.h"
 
 // ---------------------------------------------------------------- settings
 typedef struct { NSString *value, *label, *note; } Choice;
@@ -95,7 +96,7 @@ static NSImage *ready(NSImage *img, CGFloat maxw)
  * renderer; each group of settings is a tile (Display, 3D graphics, Multiplayer, Updates) that opens as a panel over the
  * window, with Back where Quit was. */
 @interface DSSection : NSObject
-@property NSString *title; @property NSArray<DSRow *> *rows;
+@property NSString *title; @property NSArray<DSRow *> *rows; @property NSString *caption;   /* (caption: a paragraph under the rows) */
 @property (copy) void (^activate)(void); @property (copy) NSString *(^summary)(void);
 @end
 @implementation DSSection @end
@@ -629,6 +630,10 @@ static int frames_drawn;   /* (DS_LAUNCHER_TIMING: frames a second, in the windo
             draw_text(ch[@"note"] ?: @"", book(12, YES), dim(), NSMakeRect(NSMaxX(r) - 360, r.origin.y + 38, 360, 18), NSTextAlignmentCenter, nil);
             if (k + 1 < (NSInteger)self.rows.count) { [rgb(0.55, 0.38, 0.2, 0.35) setFill]; NSRectFillUsingOperation(NSMakeRect(r.origin.x, NSMaxY(r) + 3, r.size.width, 1), NSCompositingOperationSourceOver); }
         }
+        NSString *cap = self.sections[self.open].caption;
+        if (cap.length && self.rows.count) { NSRect last = [self rowRect:(NSInteger)self.rows.count - 1];
+            [cap drawWithRect:NSMakeRect(last.origin.x, NSMaxY(last) + 22, last.size.width, 120) options:NSStringDrawingUsesLineFragmentOrigin
+                   attributes:@{NSFontAttributeName: book(14, NO), NSForegroundColorAttributeName: parchment()}]; }
     }
     [self drawButton:self.quitRect title:top ? @"QUIT" : @"BACK" code:top ? HIT_QUIT : HIT_BACK primary:NO];
     NSString *hint = self.note.length ? self.note : !top ? @"Left and right change a row  ·  up and down move  ·  Esc goes back"
@@ -915,8 +920,11 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     DSRow *grp = [DSRow new]; grp.title = @"Group"; grp.choices = group_choice(saved[@"group"]);
     DSRow *rtr = [DSRow new]; rtr.title = @"Router"; rtr.choices = router_choices(); rtr.index = index_of(rtr.choices, saved[@"router"] ?: @"on", 0);
     __weak DSRow *wg = grp; grp.activate = ^{ NSString *g = group_panel(wg.choices[0][@"value"]); if (g) wg.choices = group_choice(g); };
+    DSRow *crashRow = [DSRow new]; crashRow.title = @"Crash Log"; crashRow.choices = crashlog_choices(); crashRow.index = crashlog_pref_on(saved) ? 0 : 1;
+    DSSection *crashSec = [DSSection new]; crashSec.title = @"Crash Log"; crashSec.rows = @[crashRow]; crashSec.caption = CRASHLOG_CAPTION;
+    crashSec.summary = ^NSString * { return crashRow.index ? @"Off · No log is kept" : @"On · Nothing personal; sent only if you choose"; };
     NSDictionary<NSString *, DSRow *> *rows = @{@"video": video, @"view": view, @"resolution": res, @"textures": texr, @"fps": fpsr, @"width": widr, @"zoom": zoomr,
-                                                @"scaling": scale, @"glow": glow, @"notch": notch, @"multiplayer": mp, @"group": grp, @"router": rtr};
+                                                @"scaling": scale, @"glow": glow, @"notch": notch, @"multiplayer": mp, @"group": grp, @"router": rtr, CRASHLOG_KEY: crashRow};
     const char *shot = getenv("DS_LAUNCHER_SHOT");
     if (getenv("DS_NO_LAUNCHER") && !shot) {
         if (saved.count) apply(chosen(rows));
@@ -950,7 +958,7 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     display.title = @"Display"; display.rows = notch_height() > 0 ? @[scale, notch, glow] : @[scale, glow];
     updSec.title = @"Updates"; updSec.summary = ^NSString * { NSDictionary *c = upd.choices[upd.index]; return [c[@"note"] length] ? [NSString stringWithFormat:@"%@ · %@", c[@"label"], c[@"note"]] : c[@"label"]; };
     DSLaunchView *v = [[DSLaunchView alloc] initWithFrame:NSMakeRect(0, 0, 980, 660)];
-    v.top = @[video]; v.sections = @[display, d3dSec, mpSec, updSec]; v.open = -1; v.hover = v.pressed = HIT_NONE;
+    v.top = @[video]; v.sections = @[display, d3dSec, mpSec, updSec, crashSec]; v.open = -1; v.hover = v.pressed = HIT_NONE;
     v.onSaves = ^{   /* the game's own saves folder (made if the game hasn't yet) */
         NSString *sv = [data stringByAppendingPathComponent:@"drive_c/Users/player/Saved Games/Diablo II"];
         [NSFileManager.defaultManager createDirectoryAtPath:sv withIntermediateDirectories:YES attributes:nil error:nil];

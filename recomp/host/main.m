@@ -743,7 +743,7 @@ static void game_list_open(int open)
 @end
 
 /* After a crash: say so, and offer the report (not in test mode). */
-static void show_report_alert(NSString *title, NSString *path)
+static void show_report_alert_plain(NSString *title, NSString *path)
 {
     NSAlert *al = [NSAlert new]; al.alertStyle = NSAlertStyleWarning; al.messageText = title;
     al.informativeText = [NSString stringWithFormat:@"A report was saved:\n%@\n\nIt says what the game was doing, so the problem can be found and fixed.", path];
@@ -751,6 +751,10 @@ static void show_report_alert(NSString *title, NSString *path)
     [NSApp activateIgnoringOtherApps:YES];
     if ([al runModal] == NSAlertFirstButtonReturn) [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
 }
+#define CRASHLOG_GAME @"Diablo II"
+#define CRASHLOG_REPO @"Joshspeakman/diablo-2-macos"
+#define CRASHLOG_OPTIONS @[@"video", @"view", @"resolution", @"fps", @"width", @"scaling", @"notch"]
+#include "crash_log.m"   /* the crash log (launcher option "Keep a crash log"): show_report_alert */
 static void *game_thread(void *arg)
 {
     (void)arg; char msg[256];
@@ -758,7 +762,7 @@ static void *game_thread(void *arg)
     fprintf(stderr, "Diablo2Native: game ended: %s\n", msg);
     ds_trace_save(&frame_trace);
     game_running = 0;
-    const char *rp = !strncmp(msg, "fault", 5) ? w32_crash_last_path() : 0;
+    const char *rp = !strncmp(msg, "fault", 5) ? w32_crash_last_path() : crashlog_unreported(msg);
     NSString *path = rp ? @(rp) : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         capture(0);
@@ -918,7 +922,7 @@ int main(int argc, char **argv)
             fps = getenv("D2_FPS");
             if (fps && atoi(fps) > 25 && !getenv("DSR_FPSCAP")) setenv("DSR_FPSCAP", "0", 1);
         }
-        w32_crash_init(data, DS_BUILD); w32_crash_thread("macOS UI thread");
+        w32_crash_init(data, DS_BUILD); crashlog_init(data); w32_crash_thread("macOS UI thread");
         { void w32_registry_install(const char *); w32_registry_install(data); }   /* values the game's installer would have written */
         NSSetUncaughtExceptionHandler(on_objc_exception);
         test_mode = getenv("DS_TEST") && atoi(getenv("DS_TEST"));
