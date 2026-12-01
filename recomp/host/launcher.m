@@ -934,6 +934,8 @@ static void launcher_edit_menu(NSString *app)
 #define RELAY_TITLE @"Diablo II"
 #define RELAY_HOME @"Diablo II Launcher"
 #define RELAY_EXE @"Game.exe"
+#define RELAY_HOST_NOTE @"Host Game in the game; friends join with your room code"
+#define RELAY_JOIN_NOTE @"Join Game in the game picks the room"
 #include "launcher_relay.m"
 void ds_launcher_game_shown(void)
 {

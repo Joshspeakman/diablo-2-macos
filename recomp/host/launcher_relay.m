@@ -4,6 +4,7 @@
  *   RELAY_GAME       the game's name at a lobby;  RELAY_APP: the Edgegap app a relay is registered as
  *   RELAY_TITLE      the game's name in sentences;  RELAY_HOME: the folder in Application Support for the secrets
  *   RELAY_EXE        the game's executable in its folder (what the relay compares between host and joiners)
+ *   RELAY_HOST_NOTE, RELAY_JOIN_NOTE  what the Room row says the player does in the game to host and to join
  *
  * Online Server plays the game's own Internet games through a relay (runtime/win32/relay.c, recomp/relay), so nobody
  * opens a port, a firewall rule or a router mapping. No relay is built in: where it comes from is the Server row:
@@ -188,8 +189,8 @@ static NSArray<DSRow *> *rl_rows(NSDictionary *saved, NSMutableDictionary<NSStri
     rlFrom.index = 0; for (NSUInteger k = 0; k < rlFrom.choices.count; k++) if ([rlFrom.choices[k][@"value"] isEqual:saved[@"relay_from"]]) rlFrom.index = (NSInteger)k;
     rlFrom.shown = on;
     rlRole = [DSRow new]; rlRole.title = @"Room";
-    rlRole.choices = @[@{@"value": @"host", @"label": @"Host a Room", @"note": @"Host Game in the game; friends join with your room code"},
-                       @{@"value": @"join", @"label": @"Join a Room", @"note": @"Join Game in the game picks the room"}];
+    rlRole.choices = @[@{@"value": @"host", @"label": @"Host a Room", @"note": RELAY_HOST_NOTE},
+                       @{@"value": @"join", @"label": @"Join a Room", @"note": RELAY_JOIN_NOTE}];
     rlRole.index = [saved[@"relay_role"] isEqual:@"join"] ? 1 : 0; rlRole.shown = on;
     rlAddr = [DSRow new]; rlAddr.title = @"Relay"; rlAddr.choices = one(saved[@"relay_addr"] ?: @"", @"", @"");
     rlAddr.shown = ^BOOL { return rl_on() && ([@[@"fly", @"edgegap"] containsObject:rl_from()] || ([rl_from() isEqualToString:@"account"] && rl_join())); };
