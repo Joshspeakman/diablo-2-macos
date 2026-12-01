@@ -37,6 +37,9 @@ recorded sound and the files the game writes:
             between packets instead of spinning on a closed connection), and the host ends without a fault or report
   gamelist  the same through the Battle.net button (ONLINE GAMES) and the game list: the joiner picks the host from it
             and the host's server has accepted the second player
+  relay     the same through an online relay (Online Server: recomp/relay/d2relay.py on this Mac, runtime/win32/relay.c):
+            the host's game takes a room when it hosts, the joiner's list shows that room alone and joins it through
+            the relay, both are in Act 1, and the game list, the DHT and the router stayed off
 
 The game folder is only read. Nothing is written outside the scratch folder."""
 import argparse, glob, os, struct, subprocess, sys, time, wave, math
@@ -284,6 +287,41 @@ try:
                'host and joiner in Act 1: %s/%s; the joiner picked %s from the list; both went through the Battle.net button' % (
                    hud(hs)[0], hud(js)[0], 'HostMac' if listed else 'nothing'))
         host.stop(); join.stop()
+    # ---------------- Online Server: the same games through a relay (no list, no DHT, no router) ----------------
+    if stage('relay'):
+        import socket as _s
+        def free():
+            with _s.socket() as k: k.bind(('127.0.0.1', 0)); return k.getsockname()[1]
+        rport = free(); rlog = open(os.path.join(WORK, 'relay.log'), 'w')
+        relay = subprocess.Popen([sys.executable, '-u', os.path.join(ROOT, 'relay', 'd2relay.py'), '--port', str(rport), '--host', '127.0.0.1'], stdout=rlog, stderr=rlog)
+        try:
+            def to_online(g):
+                time.sleep(5)
+                for _ in range(4): g.send('click:400,300', 3)                                 # videos, title -> main menu
+                g.send('click:400,349', 3)                                                    # Battle.net (ONLINE GAMES) -> the TCP/IP screen
+            base = {'W32_NETLOG': '1', 'D2_MULTIPLAYER': 'relay', 'D2_GAMELIST_AUTO': '1', 'DS_NO_PORTMAP': '1',
+                    'D2_RELAY': '127.0.0.1:%d' % rport, 'D2_RELAY_BUILD': '0123456789abcdef'}
+            host = Game('relay-host', dict(base, D2_ROOM='host', D2_RELAY_CODE='K7QM4P', D2_RELAY_NAME='HostMac',
+                                           D2_RELAY_STATUS=os.path.join(WORK, 'relay-host-status.txt'))); to_online(host)
+            host.send('click:400,189', 3)                                                     # Host Game: the hero selection
+            host.send('click:400,300', 2); host.send('type:HostMac', 2); host.send('click:690,555', 12)
+            join = Game('relay-join', dict(base, D2_ROOM='K7QM4P', D2_RELAY_LOCAL_PORT=str(free()),
+                                           D2_RELAY_STATUS=os.path.join(WORK, 'relay-join-status.txt'))); to_online(join)
+            join.send('click:400,246', 8)                                                     # Join Game: the room is listed and joined
+            join.send('click:140,495', 3)                                                     # Create New Character
+            join.send('click:400,300', 2); join.send('type:JoinMac', 2); join.send('click:690,555', 5)
+            join.send('click:690,555', 14)                                                    # OK: into the host's game
+            hs, js = host.shot('host'), join.shot('join')
+            jl = open(join.log, errors='replace').read(); hl = open(host.log, errors='replace').read()
+            listed = 'd2net: joining 127.0.0.1 (Room K7QM4P)' in jl
+            room = 'relay: state=hosting' in hl and 'room=K7QM4P' in hl and 'players=1' in hl
+            quiet = 'd2net: hosting' not in hl and 'd2net: Internet games' not in hl + jl
+            report('relay', hud(hs)[0] and hud(js)[0] and listed and room and quiet,
+                   'host and joiner in Act 1: %s/%s; the room listed and joined: %s; the host room has a player: %s; list, DHT and router off: %s' % (
+                       hud(hs)[0], hud(js)[0], listed, room, quiet))
+            host.stop(); join.stop()
+        finally:
+            relay.terminate(); relay.wait(timeout=10); rlog.close()
 except Exception as e:
     report('error', False, repr(e))
 finally:

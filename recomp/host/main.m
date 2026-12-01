@@ -648,6 +648,7 @@ static GameListPanel *game_list;
 static NSString *gl_where(const D2NetGame *g)
 {
     uint32_t ip = ntohl(g->ip); char a[32]; struct in_addr ia = {g->ip}; inet_ntop(AF_INET, &ia, a, sizeof a);
+    if ((ip >> 24) == 127 && getenv("D2_RELAY") && *getenv("D2_RELAY")) return @"Online server (relay)";   /* the room (relay.c) */
     return (ip >> 24) == 127 ? @"This Mac" : g->local ? [NSString stringWithFormat:@"Local network (%s)", a] : [NSString stringWithFormat:@"Internet (%s)", a];
 }
 @implementation GameListPanel
@@ -884,7 +885,8 @@ int main(int argc, char **argv)
                     extern char **environ; setenv("DS_NO_LAUNCHER", "1", 1); pid_t pid;
                     int rc = posix_spawn(&pid, argv[0], NULL, NULL, argv, environ);
                     fprintf(stderr, "Diablo2Native: the game in a new process (%d, %s)\n", rc ? -1 : (int)pid, rc ? strerror(rc) : "started");
-                    if (rc == 0) return 0;
+                    /* a relay on the player's own Edgegap account: this process waits for the game, then offers to stop it */
+                    if (rc == 0) { void ds_launcher_watch(pid_t); ds_launcher_watch(pid); return 0; }
                     unsetenv("DS_NO_LAUNCHER");                           /* could not: carry on here */
                 }
             }
