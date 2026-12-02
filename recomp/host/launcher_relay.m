@@ -44,8 +44,7 @@ static NSString *new_code(void)
 }
 
 /* the rows (made by rl_rows) */
-static DSRow *rlMode, *rlAddr, *rlRole, *rlCode, *rlHostCode, *rlJoinCode, *rlFind, *rlList, *rlName, *rlPass;
-static NSString *rlJoinPass;                                      /* a joiner's password hash for the room picked (not kept) */
+static DSRow *rlMode, *rlAddr, *rlRole, *rlCode, *rlHostCode, *rlJoinCode, *rlFind, *rlList, *rlName, *rlPass, *rlJoinPw;
 static __weak NSView *rlView;
 static const char *rlGameDir;
 
@@ -148,12 +147,13 @@ static void rl_refresh(void)
     if (!rl_join()) rlCode.choices = one(@"", pretty(canon(rv(rlHostCode))), @"Friends join with this code · press for a new one");
     else {
         NSString *j = canon(rv(rlJoinCode));
-        rlCode.choices = one(@"", j.length ? pretty(j) : @"(none)", rlJoinPass.length ? @"The host's room code · password given" : @"The host's room code · press to type it, or Find a Game");
+        rlCode.choices = one(@"", j.length ? pretty(j) : @"(none)", @"The host's room code · press to type it, or Find a Game");
     }
     rlFind.choices = one(@"", @"Find a Game", @"Public games on this server · press to look");
     rlName.choices = one(rv(rlName), rl_room_name(), @"What Find a Game shows · press to change it");
     rlPass.choices = one(rv(rlPass), rv(rlPass).length ? @"Password Set" : @"No Password", rv(rlPass).length ? @"Friends type it to join · press to change or clear" : @"Anyone with the code joins · press to set one");
-    for (DSRow *r in @[rlAddr, rlCode, rlFind, rlName, rlPass]) r.index = 0;
+    rlJoinPw.choices = one(rv(rlJoinPw), rv(rlJoinPw).length ? @"Password Given" : @"No Password", rv(rlJoinPw).length ? @"The room's password · press to change or clear" : @"Only for a room with one · press to type it");
+    for (DSRow *r in @[rlAddr, rlCode, rlFind, rlName, rlPass, rlJoinPw]) r.index = 0;
     rlView.needsDisplay = YES;
 }
 
@@ -200,7 +200,8 @@ static NSArray<DSRow *> *rl_rows(NSDictionary *saved, NSMutableDictionary<NSStri
     rlName.shown = ^BOOL { return rl_on() && !rl_join() && rl_public(); };
     rlPass = [DSRow new]; rlPass.title = @"Password"; rlPass.choices = one(saved[@"relay_pass"] ?: @"", @"", @""); rlPass.shown = hosting;
     rows[@"relay_role"] = rlRole; rows[@"relay_addr"] = rlAddr; rows[@"host_code"] = rlHostCode; rows[@"join_code"] = rlJoinCode;
-    rows[@"relay_listing"] = rlList; rows[@"relay_name"] = rlName; rows[@"relay_pass"] = rlPass;   /* (relay_pass: the hash only) */
+    rlJoinPw = [DSRow new]; rlJoinPw.title = @"Password"; rlJoinPw.choices = one(saved[@"join_pass"] ?: @"", @"", @""); rlJoinPw.shown = ^BOOL { return rl_on() && rl_join(); };
+    rows[@"relay_listing"] = rlList; rows[@"relay_name"] = rlName; rows[@"relay_pass"] = rlPass; rows[@"join_pass"] = rlJoinPw;   /* (passwords: their hashes only) */
 
     rlAddr.activate = ^{
         NSArray *got = rl_ask(@"Server Address", @"The relay everyone in the room uses, as whoever runs it gives it: name.fly.dev, or host:port (an Edgegap relay's address has its :port). Paste it with ⌘V.",
@@ -210,7 +211,7 @@ static NSArray<DSRow *> *rl_rows(NSDictionary *saved, NSMutableDictionary<NSStri
     rlCode.activate = ^{
         if (!rl_join()) { rlHostCode.choices = one(new_code(), @"", @""); rl_refresh(); return; }
         NSArray *got = rl_ask(@"Room Code", @"The code the host gave you, like K7Q-M4P.", @[@[@"Room code", pretty(canon(rv(rlJoinCode))), @"K7Q-M4P", @NO]]);
-        if (got) { rlJoinCode.choices = one(canon(got[0]), @"", @""); rlJoinPass = nil; rl_refresh(); }
+        if (got) { rlJoinCode.choices = one(canon(got[0]), @"", @""); rl_refresh(); }
     };
     rlName.activate = ^{
         NSArray *got = rl_ask(@"Room Name", @"What everyone sees under Find a Game. Up to 32 letters.", @[@[@"Room name", rl_room_name(), [RELAY_TITLE stringByAppendingString:@" game"], @NO]]);
@@ -220,6 +221,10 @@ static NSArray<DSRow *> *rl_rows(NSDictionary *saved, NSMutableDictionary<NSStri
         NSArray *got = rl_ask(@"Room Password", @"Friends type this to join your room. Leave it empty for none. Only a scrambled form of it is kept, on this Mac and at the server.",
                               @[@[@"Password", @"", rv(rlPass).length ? @"(set: type a new one, or leave empty to clear)" : @"(none)", @YES]]);
         if (got) { NSString *pw = got[0]; rlPass.choices = one(pw.length ? rl_hash(pw) : @"", @"", @""); rl_refresh(); }
+    };
+    rlJoinPw.activate = ^{
+        NSArray *got = rl_ask(@"Room Password", @"The password the host gave you, for a room that has one. Leave it empty for none.", @[@[@"Password", @"", @"", @YES]]);
+        if (got) { NSString *pw = got[0]; rlJoinPw.choices = one(pw.length ? rl_hash(pw) : @"", @"", @""); rl_refresh(); }
     };
     rlFind.activate = ^{
         NSString *addr = rl_address(rv(rlAddr));
@@ -251,7 +256,7 @@ static NSArray<DSRow *> *rl_rows(NSDictionary *saved, NSMutableDictionary<NSStri
                     if (!got) return;
                     hash = rl_hash(got[0]);
                 }
-                rlJoinCode.choices = one(room[@"code"], @"", @""); rlJoinPass = hash; rl_refresh(); return;
+                rlJoinCode.choices = one(room[@"code"], @"", @""); rlJoinPw.choices = one(hash ?: @"", @"", @""); rl_refresh(); return;
             }
             if (r == (pick ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) continue;   /* Look Again */
             return;
@@ -264,7 +269,7 @@ static NSArray<DSRow *> *rl_rows(NSDictionary *saved, NSMutableDictionary<NSStri
         for (NSDictionary *r in rooms) printf("launcher: room %s %s/%s locked=%d %s\n", [r[@"code"] UTF8String], [r[@"players"] UTF8String], [r[@"max"] UTF8String], [r[@"locked"] intValue], [r[@"name"] UTF8String]);
         printf("launcher: rooms: %lu\n", (unsigned long)rooms.count); fflush(stdout); exit(0);
     }
-    return @[rlAddr, rlRole, rlFind, rlCode, rlList, rlName, rlPass];
+    return @[rlAddr, rlRole, rlFind, rlCode, rlJoinPw, rlList, rlName, rlPass];
 }
 
 /* what the relay said last time, when it went wrong (relay.c's status file in the data folder): for the window's
@@ -333,7 +338,7 @@ static void rl_env(NSString *data)
     else setenv(RELAY_ENV("ROOM"), canon(rv(rlJoinCode)).UTF8String, 1);
     setenv(RELAY_ENV("RELAY_NAME"), rl_room_name().UTF8String, 1);
     if (!rl_join() && rl_public()) setenv(RELAY_ENV("RELAY_PUBLIC"), "1", 1);
-    NSString *pass = rl_join() ? rlJoinPass : rv(rlPass);
+    NSString *pass = rl_join() ? rv(rlJoinPw) : rv(rlPass);
     if (pass.length == 16) setenv(RELAY_ENV("RELAY_PASS"), pass.UTF8String, 1);
     setenv(RELAY_ENV("RELAY_BUILD"), rl_build_id().UTF8String, 1);
     setenv(RELAY_ENV("RELAY_STATUS"), [data stringByAppendingPathComponent:@"relay-status.txt"].UTF8String, 1);

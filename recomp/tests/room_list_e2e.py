@@ -33,6 +33,16 @@ def launcher_rooms(data, relay):
     return [l for l in r.stdout.splitlines() if l.startswith('launcher: room ')]
 
 
+def launcher_join_env(data, relay, code, pass_hash):
+    """The launch window's Play for a code typed by hand and its Password row (DS_LAUNCHER_DRYRUN): the variables it
+    gives the game."""
+    with open(os.path.join(data, 'launcher.plist'), 'wb') as f:
+        plistlib.dump({'online': 'relay', 'multiplayer': 'relay', 'relay_addr': relay, 'relay_role': 'join', 'join_code': code, 'join_pass': pass_hash}, f)
+    r = subprocess.run([a.app, '--exe', a.exe, '--game', a.game, '--data', data], env=dict(os.environ, DS_LAUNCHER_PLAY='1', DS_LAUNCHER_DRYRUN='1'),
+                       capture_output=True, text=True, timeout=60)
+    return dict(l[len('launcher: '):].split('=', 1) for l in r.stdout.splitlines() if l.startswith('launcher: D2_'))
+
+
 def main():
     h = os.path.abspath(a.harness); tmp = tempfile.mkdtemp(prefix='room-list-e2e-'); rp = free()
     remote = os.environ.get('RELAY_E2E_ADDR', '').strip()
@@ -65,7 +75,11 @@ def main():
         for tag, pw in (('nopw', None), ('wrongpw', 'hunter3')):
             rc, st = join(tag, pw); assert rc != 0 and 'wrong password' in st, (tag, rc, st)
         rc, st = join('rightpw', 'hunter2'); assert rc == 0, (rc, st)
-        print('room list e2e: OK (public rooms listed by the launch window, a private one not; a room with a password refuses no password and a wrong one, takes the right one)')
+        # a code typed by hand and the Password row: the launcher hands the game the hash it checks
+        os.makedirs(os.path.join(tmp, 'data2'), exist_ok=True)
+        given = launcher_join_env(os.path.join(tmp, 'data2'), addr, 'TMV-4Q2', pw_hash('hunter2'))
+        assert given.get('D2_ROOM') == 'TMV4Q2' and given.get('D2_RELAY_PASS') == pw_hash('hunter2'), given
+        print('room list e2e: OK (public rooms listed by the launch window, a private one not; a room with a password refuses no password and a wrong one, takes the right one; a typed code with the Password row hands the game the hash)')
     finally:
         for p in procs: p.terminate()
         if relay: relay.terminate(); relay.wait(timeout=10)

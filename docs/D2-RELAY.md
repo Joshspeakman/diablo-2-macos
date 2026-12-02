@@ -26,8 +26,8 @@ The launcher holds no account, key or token: it only needs the relay's address. 
 | **Room Code** | Host: your code, made for you (press for a new one); tell friends. Join: the host's code |
 | **Listing** | Host: **Private** (only friends with the code join) or **Public** (listed under Find a Game for everyone on the same server with the same build of the game) |
 | **Room Name** | Host, Public: what Find a Game shows (32 letters at most) |
-| **Password** | Host: none, or one friends must type to join. Only its hash is kept (in `launcher.plist`) and sent: SHA-256 of `room:` and the password, 16 hex digits; the relay never sees the password |
-| **Find a Game** | Join: the server's public rooms (name, players, whether it has a password). Pick one to fill in Room Code; a room with a password asks for it (kept only until the game starts) |
+| **Password** | Host: none, or one friends must type to join. Join: the room's password, for a room that has one (Find a Game asks it; a code typed by hand needs it typed here). Only hashes are kept (in `launcher.plist`) and sent: SHA-256 of `room:` and the password, 16 hex digits; the relay never sees the password |
+| **Find a Game** | Join: the server's public rooms (name, players, whether it has a password). Pick one to fill in Room Code; a room with a password asks for it |
 
 In the game: the host picks TCP/IP Game, Host Game. A joiner picks TCP/IP Game, Join Game: the list shows the room
 ("Online server (relay)"); Join types its address (127.0.0.1) and connects through the relay. A crash report replaces
