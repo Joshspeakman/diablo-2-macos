@@ -1,27 +1,26 @@
 /* launcher_relay.m: the Multiplayer panel's Online Server rows. #included once by launcher.m, after DSRow and
  * DSLaunchView, with these defined first:
  *   RELAY_ENV(x)     the runtime's variable names (relay.c): RELAY_ENV("RELAY") is "D2_RELAY"
- *   RELAY_GAME       the game's name at a lobby;  RELAY_APP: the Edgegap app a relay is registered as
- *   RELAY_TITLE      the game's name in sentences;  RELAY_HOME: the folder in Application Support for the secrets
+ *   RELAY_TITLE      the game's name in sentences
  *   RELAY_EXE        the game's executable in its folder (what the relay compares between host and joiners)
  *   RELAY_HOST_NOTE, RELAY_JOIN_NOTE  what the Room row says the player does in the game to host and to join
+ *   RELAY_MAGIC      the relay's protocol word (@"D2R1", @"DFR1");  RELAY_PORT: its port when the address has none
+ *   RELAY_UDP        defined for a UDP relay (Delta Force's): the room list is asked for in datagrams, not a TCP frame
  *
  * Online Server plays the game's own Internet games through a relay (runtime/win32/relay.c, recomp/relay), so nobody
- * opens a port, a firewall rule or a router mapping. No relay is built in: where it comes from is the Server row:
- *   Fly.io         an address typed or pasted (name.fly.dev, a bare Fly app name, or host:port), the player's own or a
- *                  friend's relay;
- *   Edgegap        a running Edgegap relay's address and :port;
- *   Edgegap Lobby  a group's lobby (edgegap-kit's) starts a relay near the host and tells joiners where it is and the
- *                  host's room code: nobody needs an Edgegap account;
- *   Your Edgegap   Play as host starts a relay near the player on their own Edgegap account (a joiner types the
- *                  host's relay); the game ending, or Quit here, offers to stop it, and Your Relay stops it any time.
- * The lobby's passphrase and the API token are kept in Application Support/RELAY_HOME/edgegap.json, readable by the
- * player alone, never in launcher.plist, a log or the game's environment (the game never sees them). */
+ * opens a port, a firewall rule or a router mapping. No relay is built in, and the launcher holds no account, key or
+ * token: someone in the group runs a relay (the game-servers repository has it, with guides for Fly.io and Edgegap)
+ * and everyone pastes its address under Server.
+ * A host's room is Private (only friends with its code join) or Public (listed under Find a Game for everyone who has
+ * the same server and the same build of the game), and may have a password: the launcher keeps and sends only its
+ * hash (SHA-256 of "room:" and the password, 16 hex digits), so neither the relay nor launcher.plist holds the
+ * password itself. */
 #include <CommonCrypto/CommonDigest.h>
-#include <objc/runtime.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include "edgegap_client.m"
+#include <netdb.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <fcntl.h>
 
 static NSString *const CODE_ALPHABET = @"BCDFGHJKMPQRTVWXY2346789";   /* as the relay's: no vowels, no 0/O, 1/I/L or 5/S */
 enum { CODE_LEN = 6 };
@@ -44,78 +43,117 @@ static NSString *new_code(void)
     return c;
 }
 
-@interface RLBlockTarget : NSObject                                /* a button's action as a block (the sheet's Cancel) */
-@property (copy) void (^block)(void);
-- (void)fire;
-@end
-@implementation RLBlockTarget
-- (void)fire { if (self.block) self.block(); }
-@end
-
-/* the rows (made by rl_rows), the secrets, and a relay on the player's own account */
-static DSRow *rlMode, *rlFrom, *rlAddr, *rlLobby, *rlAcct, *rlRole, *rlCode, *rlStop, *rlHostCode, *rlJoinCode, *rlApp, *rlVer;
-static NSString *rlPass = @"", *rlToken = @"";
-static NSDictionary *relay_running;                               /* request_id, address, location */
-static NSString *relay_resolved, *code_resolved;                  /* Play: the relay the lobby or Edgegap gave; a joiner's code from the lobby */
+/* the rows (made by rl_rows) */
+static DSRow *rlMode, *rlAddr, *rlRole, *rlCode, *rlHostCode, *rlJoinCode, *rlFind, *rlList, *rlName, *rlPass;
+static NSString *rlJoinPass;                                      /* a joiner's password hash for the room picked (not kept) */
 static __weak NSView *rlView;
 static const char *rlGameDir;
 
 static NSString *rv(DSRow *r) { return r ? (r.choices[r.index][@"value"] ?: @"") : @""; }
+static NSString *rl_trim(NSString *s) { return [s ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 static BOOL rl_on(void) { return [rv(rlMode) isEqualToString:@"relay"]; }
-static NSString *rl_from(void) { return rv(rlFrom); }
 static BOOL rl_join(void) { return [rv(rlRole) isEqualToString:@"join"]; }
 static NSArray *one(NSString *value, NSString *label, NSString *note) { return @[@{@"value": value ?: @"", @"label": label ?: @"", @"note": note ?: @""}]; }
-static NSString *rl_app(void) { NSString *a = eg_trim(rv(rlApp)); return a.length ? a : RELAY_APP; }
-static NSString *rl_version(void) { NSString *v = eg_trim(rv(rlVer)); return v.length ? v : @"v1"; }
 
-static NSString *rl_home(void)
+/* a relay's address as typed or pasted: host[:port] (a scheme, a path and spaces dropped; a bare name is that Fly.io
+ * app, name.fly.dev). "" when there is none. */
+static NSString *rl_address(NSString *typed)
 {
-    const char *e = getenv(RELAY_ENV("EDGEGAP_HOME"));
-    if (e && *e) return @(e);
-    NSString *as = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject ?: NSHomeDirectory();
-    return [as stringByAppendingPathComponent:RELAY_HOME];
+    NSString *s = rl_trim(typed);
+    NSRange r = [s rangeOfString:@"://"]; if (r.location != NSNotFound) s = [s substringFromIndex:NSMaxRange(r)];
+    s = [s componentsSeparatedByString:@"/"].firstObject ?: @"";
+    s = [[s componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+    if (s.length && ![s containsString:@"."] && ![s containsString:@":"] && ![s isEqualToString:@"localhost"]) s = [s stringByAppendingString:@".fly.dev"];
+    return s;
 }
-static NSString *secrets_path(void) { return [rl_home() stringByAppendingPathComponent:@"edgegap.json"]; }
-static NSString *running_path(void) { return [rl_home() stringByAppendingPathComponent:@"edgegap-running.json"]; }
-static NSDictionary *read_running(void)
+
+/* a room password's hash, as the relay compares it: the first 16 hex digits of SHA-256("room:" + password) */
+static NSString *rl_hash(NSString *pw)
 {
-    NSData *d = [NSData dataWithContentsOfFile:running_path()]; id j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-    return [j isKindOfClass:NSDictionary.class] && [j[@"request_id"] isKindOfClass:NSString.class] ? j : nil;
+    NSData *d = [[@"room:" stringByAppendingString:pw ?: @""] dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+    NSMutableString *s = [NSMutableString string]; for (int k = 0; k < 8; k++) [s appendFormat:@"%02x", h[k]];
+    return s;
 }
-static void rl_refresh(void);
-static void save_running(NSDictionary *r)
+static BOOL rl_public(void) { return [rv(rlList) isEqualToString:@"public"]; }
+static NSString *rl_room_name(void) { NSString *n = rl_trim(rv(rlName)); return n.length ? n : [RELAY_TITLE stringByAppendingString:@" game"]; }
+
+/* Find a Game: the relay's public rooms of this build, each @{code, players, max, locked, name}; nil and *err if the
+ * relay can't be asked. Blocks for a few seconds at most (run off the main thread). */
+static NSString *rl_build_id(void);
+static NSArray<NSDictionary *> *rl_rooms_fetch(NSString *addr, NSString *build, NSString **err)
 {
-    relay_running = r;
-    if (r) {
-        [NSFileManager.defaultManager createDirectoryAtPath:rl_home() withIntermediateDirectories:YES attributes:nil error:nil];
-        [[NSJSONSerialization dataWithJSONObject:r options:0 error:nil] writeToFile:running_path() atomically:YES];
-    } else [NSFileManager.defaultManager removeItemAtPath:running_path() error:nil];
-    rl_refresh();
+    NSString *host = addr, *port = RELAY_PORT; NSRange c = [addr rangeOfString:@":" options:NSBackwardsSearch];
+    if (c.location != NSNotFound) { host = [addr substringToIndex:c.location]; port = [addr substringFromIndex:c.location + 1]; }
+    struct addrinfo hint = {0}, *res = NULL; hint.ai_family = AF_UNSPEC;
+#ifdef RELAY_UDP
+    hint.ai_socktype = SOCK_DGRAM;
+#else
+    hint.ai_socktype = SOCK_STREAM;
+#endif
+    if (getaddrinfo(host.UTF8String, port.UTF8String, &hint, &res) || !res) { *err = [NSString stringWithFormat:@"Can't find the server %@.", host]; return nil; }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); *err = @"Can't open a connection."; return nil; }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen); freeaddrinfo(res);
+    struct pollfd pf = {fd, POLLOUT, 0};
+    if (rc < 0 && (errno != EINPROGRESS || poll(&pf, 1, 4000) != 1 || (pf.revents & (POLLERR | POLLHUP)))) {
+        close(fd); *err = [NSString stringWithFormat:@"Can't reach the server %@.", addr]; return nil; }
+    NSString *text = [NSString stringWithFormat:@"%@ list %@", RELAY_MAGIC, build];
+    uint8_t ans[4200]; ssize_t n = -1; NSData *body = nil; NSString *refused = nil;
+    BOOL (^wait_in)(int) = ^BOOL(int ms) { struct pollfd q = {fd, POLLIN, 0}; return poll(&q, 1, ms) == 1; };
+#ifdef RELAY_UDP
+    uint8_t req[64] = {0}; req[0] = 9; memcpy(req + 10, text.UTF8String, MIN(strlen(text.UTF8String), sizeof req - 10));
+    for (int tries = 0; tries < 3 && !body && !refused; tries++) {        /* LIST, a COOKIE back, LIST again with it, ROOMS */
+        memset(req + 6, 0, 4);
+        if (send(fd, req, sizeof req, 0) < 0 || !wait_in(1500) || (n = recv(fd, ans, sizeof ans, 0)) < 6) continue;
+        if (ans[0] == 2 && n >= 10) { memcpy(req + 6, ans + 6, 4); if (send(fd, req, sizeof req, 0) < 0 || !wait_in(1500) || (n = recv(fd, ans, sizeof ans, 0)) < 6) continue; }
+        if (ans[0] == 10) body = [NSData dataWithBytes:ans + 6 length:(NSUInteger)(n - 6)];
+        else if (ans[0] == 8) refused = [[NSString alloc] initWithBytes:ans + 6 length:(NSUInteger)(n - 6) encoding:NSUTF8StringEncoding];
+    }
+#else
+    const char *t = text.UTF8String; size_t tl = strlen(t); uint8_t req[4 + 200];
+    req[0] = 1; req[1] = 0; req[2] = (uint8_t)(tl >> 8); req[3] = (uint8_t)tl; memcpy(req + 4, t, MIN(tl, (size_t)200));
+    if (send(fd, req, 4 + MIN(tl, (size_t)200), 0) > 0) {
+        size_t got = 0, need = 4; double until = CFAbsoluteTimeGetCurrent() + 4;
+        while (got < need && got < sizeof ans && CFAbsoluteTimeGetCurrent() < until) {
+            if (!wait_in(500)) continue;
+            n = recv(fd, ans + got, sizeof ans - got, 0); if (n <= 0) break; got += (size_t)n;
+            if (got >= 4) need = 4 + ((size_t)ans[2] << 8 | ans[3]);
+        }
+        if (got >= need && need >= 4) {
+            if (ans[0] == 9) body = [NSData dataWithBytes:ans + 4 length:need - 4];
+            else if (ans[0] == 8) refused = [[NSString alloc] initWithBytes:ans + 4 length:need - 4 encoding:NSUTF8StringEncoding];
+        }
+    }
+#endif
+    close(fd);
+    if (refused) { *err = [refused hasPrefix:@"version"] ? @"That server is another kind of relay (or an older one without a room list)." : refused; return nil; }
+    if (!body) { *err = [NSString stringWithFormat:@"The server %@ didn't answer.", addr]; return nil; }
+    NSMutableArray *rooms = [NSMutableArray array];
+    for (NSString *l in [[[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"]) {
+        NSArray *f = [l componentsSeparatedByString:@"\t"]; if (f.count < 5 || !valid_code(f[0])) continue;
+        [rooms addObject:@{@"code": f[0], @"players": f[1], @"max": f[2], @"locked": @([f[3] isEqual:@"1"]), @"name": f[4]}];
+    }
+    return rooms;
 }
-static void save_secrets(void) { eg_secrets_write(secrets_path(), @{@"passphrase": rlPass ?: @"", @"token": rlToken ?: @""}); }
 
 /* the text rows' words, from what they hold */
 static void rl_refresh(void)
 {
-    if (!rlFrom) return;
-    NSString *from = rl_from(), *addr = eg_trim(rv(rlAddr)), *lob = eg_trim(rv(rlLobby));
-    rlAddr.choices = one(addr, addr.length ? addr : @"(none)",
-                         [from isEqualToString:@"edgegap"] ? @"A running Edgegap relay: name.pr.edgegap.net:31504 · press to paste"
-                         : [from isEqualToString:@"account"] ? @"The host's relay, with its :port · press to type or paste"
-                         : @"Yours or a friend's: name.fly.dev, or host:port · press to paste");
-    rlLobby.choices = one(lob, lob.length ? lob : @"(none)", rlPass.length ? @"Passphrase saved · press to change either" : @"Press to type your group's lobby and passphrase");
-    /* (no dots: the launcher's lettering has no bullet) */
-    rlAcct.choices = one(@"", rlToken.length >= 8 ? [@"Token ending " stringByAppendingString:[rlToken substringFromIndex:rlToken.length - 4]] : rlToken.length ? @"Token saved" : @"(no API token)",
-                         [NSString stringWithFormat:@"App %@ %@ · press to paste your token", rl_app(), rl_version()]);
+    if (!rlAddr) return;
+    NSString *addr = rl_address(rv(rlAddr));
+    rlAddr.choices = one(rv(rlAddr), addr.length ? addr : @"(none)", @"The relay's address: name.fly.dev, or host:port · press to paste");
     if (!valid_code(canon(rv(rlHostCode)))) rlHostCode.choices = one(new_code(), @"", @"");
     if (!rl_join()) rlCode.choices = one(@"", pretty(canon(rv(rlHostCode))), @"Friends join with this code · press for a new one");
     else {
         NSString *j = canon(rv(rlJoinCode));
-        rlCode.choices = one(@"", j.length ? pretty(j) : @"(none)", [from isEqualToString:@"lobby"] ? @"The host's code · empty: the lobby tells it" : @"The host's room code · press to type it");
+        rlCode.choices = one(@"", j.length ? pretty(j) : @"(none)", rlJoinPass.length ? @"The host's room code · password given" : @"The host's room code · press to type it, or Find a Game");
     }
-    NSString *where = [relay_running[@"location"] length] ? [@"in " stringByAppendingString:relay_running[@"location"]] : [@"at " stringByAppendingString:relay_running[@"address"] ?: @""];
-    rlStop.choices = one(@"", @"Stop It", [NSString stringWithFormat:@"Running %@ · billed while it runs", where]);
-    for (DSRow *r in @[rlAddr, rlLobby, rlAcct, rlCode, rlStop]) r.index = 0;
+    rlFind.choices = one(@"", @"Find a Game", @"Public games on this server · press to look");
+    rlName.choices = one(rv(rlName), rl_room_name(), @"What Find a Game shows · press to change it");
+    rlPass.choices = one(rv(rlPass), rv(rlPass).length ? @"Password Set" : @"No Password", rv(rlPass).length ? @"Friends type it to join · press to change or clear" : @"Anyone with the code joins · press to set one");
+    for (DSRow *r in @[rlAddr, rlCode, rlFind, rlName, rlPass]) r.index = 0;
     rlView.needsDisplay = YES;
 }
 
@@ -135,116 +173,98 @@ static NSArray<NSString *> *rl_ask(NSString *title, NSString *info, NSArray<NSAr
     for (NSUInteger k = 0; k + 1 < tfs.count; k++) tfs[k].nextKeyView = tfs[k + 1];
     a.accessoryView = box; [a addButtonWithTitle:@"Save"]; [a addButtonWithTitle:@"Cancel"]; [a layout]; a.window.initialFirstResponder = tfs.firstObject;
     if ([a runModal] != NSAlertFirstButtonReturn) return nil;
-    NSMutableArray *out = [NSMutableArray array]; for (NSTextField *t in tfs) [out addObject:eg_trim(t.stringValue)];
+    NSMutableArray *out = [NSMutableArray array]; for (NSTextField *t in tfs) [out addObject:rl_trim(t.stringValue)];
     return out;
-}
-
-/* Your Relay: Stop It (and the same at the game's end, or Quit here): off the main thread, then forgotten */
-static BOOL rl_stop_now(NSString **err)
-{
-    if (!relay_running) return YES;
-    __block BOOL ok = NO; __block NSString *e = nil; NSString *tok = rlToken, *rid = relay_running[@"request_id"];
-    dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ ok = eg_stop(tok, rid, &e); dispatch_semaphore_signal(done); });
-    while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW)) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-    if (ok) save_running(nil);
-    if (err) *err = e;
-    return ok;
-}
-static void rl_stop_failed(NSString *e)
-{
-    NSAlert *f = [NSAlert new]; f.messageText = @"Edgegap didn't stop your relay";
-    f.informativeText = [NSString stringWithFormat:@"%@\n\nStop it in Edgegap's dashboard (deployment %@). It also stops itself once nobody has been on it for ten minutes.", e ?: @"", relay_running[@"request_id"]];
-    [f runModal];
-}
-static void rl_offer_stop(void)
-{
-    if (!relay_running || getenv("DS_LAUNCHER_SHOT") || getenv("DS_TEST")) return;
-    const char *answer = getenv("DS_LAUNCHER_STOP_ANSWER");          /* testing: stop or keep, without the question */
-    if (answer) { fprintf(stderr, "launcher: the relay offered to stop: %s\n", answer);
-                  if (!strcmp(answer, "stop")) { NSString *e = nil; if (!rl_stop_now(&e)) fprintf(stderr, "launcher: not stopped: %s\n", e.UTF8String); }
-                  return; }
-    NSString *where = [relay_running[@"location"] length] ? relay_running[@"location"] : relay_running[@"address"];
-    NSAlert *a = [NSAlert new];
-    a.messageText = [NSString stringWithFormat:@"Your Edgegap relay (%@) is still running, and Edgegap bills it while it runs.", where];
-    a.informativeText = @"Stop it now? If friends are still in a game on it, keep it: it stops itself once nobody has been on it for ten minutes.";
-    [a addButtonWithTitle:@"Stop It"]; [a addButtonWithTitle:@"Keep It Running"];
-    [NSApp activateIgnoringOtherApps:YES];
-    if ([a runModal] != NSAlertFirstButtonReturn) return;
-    NSString *e = nil; if (!rl_stop_now(&e)) rl_stop_failed(e);
 }
 
 /* the Online Server rows, in the panel's order; the ones kept in launcher.plist go in `rows` too */
 static NSArray<DSRow *> *rl_rows(NSDictionary *saved, NSMutableDictionary<NSString *, DSRow *> *rows, DSRow *mode, const char *game_dir)
 {
     rlMode = mode; rlGameDir = game_dir;
-    NSDictionary *sec = eg_secrets_read(secrets_path()); rlPass = sec[@"passphrase"] ?: @""; rlToken = sec[@"token"] ?: @"";
-    relay_running = read_running();
     BOOL (^on)(void) = ^BOOL { return rl_on(); };
-    rlFrom = [DSRow new]; rlFrom.title = @"Server";
-    rlFrom.choices = @[@{@"value": @"fly", @"label": @"Fly.io", @"note": @"A relay's address: on Fly.io, or anywhere"},
-                       @{@"value": @"edgegap", @"label": @"Edgegap", @"note": @"A running Edgegap relay: its address and :port"},
-                       @{@"value": @"lobby", @"label": @"Edgegap Lobby", @"note": @"Your group's lobby starts the relay. No account needed"},
-                       @{@"value": @"account", @"label": @"Your Edgegap", @"note": @"Hosting starts a relay on your own Edgegap account"}];
-    rlFrom.index = 0; for (NSUInteger k = 0; k < rlFrom.choices.count; k++) if ([rlFrom.choices[k][@"value"] isEqual:saved[@"relay_from"]]) rlFrom.index = (NSInteger)k;
-    rlFrom.shown = on;
+    rlAddr = [DSRow new]; rlAddr.title = @"Server"; rlAddr.choices = one(saved[@"relay_addr"] ?: @"", @"", @""); rlAddr.shown = on;
     rlRole = [DSRow new]; rlRole.title = @"Room";
     rlRole.choices = @[@{@"value": @"host", @"label": @"Host a Room", @"note": RELAY_HOST_NOTE},
                        @{@"value": @"join", @"label": @"Join a Room", @"note": RELAY_JOIN_NOTE}];
     rlRole.index = [saved[@"relay_role"] isEqual:@"join"] ? 1 : 0; rlRole.shown = on;
-    rlAddr = [DSRow new]; rlAddr.title = @"Relay"; rlAddr.choices = one(saved[@"relay_addr"] ?: @"", @"", @"");
-    rlAddr.shown = ^BOOL { return rl_on() && ([@[@"fly", @"edgegap"] containsObject:rl_from()] || ([rl_from() isEqualToString:@"account"] && rl_join())); };
-    rlLobby = [DSRow new]; rlLobby.title = @"Lobby"; rlLobby.choices = one(saved[@"lobby_url"] ?: @"", @"", @"");
-    rlLobby.shown = ^BOOL { return rl_on() && [rl_from() isEqualToString:@"lobby"]; };
-    rlAcct = [DSRow new]; rlAcct.title = @"Edgegap"; rlAcct.choices = one(@"", @"", @"");
-    rlAcct.shown = ^BOOL { return rl_on() && [rl_from() isEqualToString:@"account"] && !rl_join(); };
     rlCode = [DSRow new]; rlCode.title = @"Room Code"; rlCode.choices = one(@"", @"", @""); rlCode.shown = on;
-    rlStop = [DSRow new]; rlStop.title = @"Your Relay"; rlStop.choices = one(@"", @"", @"");
-    rlStop.shown = ^BOOL { return relay_running != nil; };
     rlHostCode = [DSRow new]; rlHostCode.choices = one(valid_code(canon(saved[@"host_code"])) ? canon(saved[@"host_code"]) : new_code(), @"", @"");
     rlJoinCode = [DSRow new]; rlJoinCode.choices = one(saved[@"join_code"] ?: @"", @"", @"");
-    rlApp = [DSRow new]; rlApp.choices = one(saved[@"eg_app"] ?: RELAY_APP, @"", @"");
-    rlVer = [DSRow new]; rlVer.choices = one(saved[@"eg_version"] ?: @"v1", @"", @"");
-    rows[@"relay_from"] = rlFrom; rows[@"relay_role"] = rlRole; rows[@"relay_addr"] = rlAddr; rows[@"lobby_url"] = rlLobby;
-    rows[@"host_code"] = rlHostCode; rows[@"join_code"] = rlJoinCode; rows[@"eg_app"] = rlApp; rows[@"eg_version"] = rlVer;
+    BOOL (^hosting)(void) = ^BOOL { return rl_on() && !rl_join(); };
+    rlFind = [DSRow new]; rlFind.title = @"Find a Game"; rlFind.choices = one(@"", @"", @""); rlFind.shown = ^BOOL { return rl_on() && rl_join(); };
+    rlList = [DSRow new]; rlList.title = @"Listing";
+    rlList.choices = @[@{@"value": @"private", @"label": @"Private", @"note": @"Only friends you give the code to can join"},
+                       @{@"value": @"public", @"label": @"Public", @"note": @"Listed under Find a Game for everyone on this server"}];
+    rlList.index = [saved[@"relay_listing"] isEqual:@"public"] ? 1 : 0; rlList.shown = hosting;
+    rlName = [DSRow new]; rlName.title = @"Room Name"; rlName.choices = one(saved[@"relay_name"] ?: @"", @"", @"");
+    rlName.shown = ^BOOL { return rl_on() && !rl_join() && rl_public(); };
+    rlPass = [DSRow new]; rlPass.title = @"Password"; rlPass.choices = one(saved[@"relay_pass"] ?: @"", @"", @""); rlPass.shown = hosting;
+    rows[@"relay_role"] = rlRole; rows[@"relay_addr"] = rlAddr; rows[@"host_code"] = rlHostCode; rows[@"join_code"] = rlJoinCode;
+    rows[@"relay_listing"] = rlList; rows[@"relay_name"] = rlName; rows[@"relay_pass"] = rlPass;   /* (relay_pass: the hash only) */
 
     rlAddr.activate = ^{
-        NSArray *got = rl_ask(@"Relay Address", [rl_from() isEqualToString:@"fly"] ? @"The relay everyone in the room uses (yours or a friend's): name.fly.dev, a Fly app's name, or host:port. Paste it with ⌘V."
-                                                                                     : @"The relay's address with its port, as Edgegap shows it: name.pr.edgegap.net:31504. Paste it with ⌘V.",
-                              @[@[@"Relay", rv(rlAddr), @"name.fly.dev or host:port", @NO]]);
+        NSArray *got = rl_ask(@"Server Address", @"The relay everyone in the room uses, as whoever runs it gives it: name.fly.dev, or host:port (an Edgegap relay's address has its :port). Paste it with ⌘V.",
+                              @[@[@"Server", rv(rlAddr), @"name.fly.dev or host:port", @NO]]);
         if (got) { rlAddr.choices = one(got[0], @"", @""); rl_refresh(); }
-    };
-    rlLobby.activate = ^{
-        NSArray *got = rl_ask(@"Edgegap Lobby", @"Your group's lobby starts a relay near the host and tells everyone else where it is. Everyone in the group types the same address and passphrase. The passphrase stays on this Mac.",
-                              @[@[@"Lobby address", rv(rlLobby), @"lobby.example.org", @NO], @[@"Passphrase", rlPass, @"the words your group chose", @YES]]);
-        if (got) { rlLobby.choices = one(got[0], @"", @""); rlPass = got[1]; save_secrets(); rl_refresh(); }
-    };
-    rlAcct.activate = ^{
-        NSArray *got = rl_ask(@"Your Edgegap", @"Hosting starts a relay near you on your own Edgegap account. Paste your API token (Edgegap: User Settings, Tokens): it stays on this Mac and goes only to Edgegap.",
-                              @[@[@"API token", rlToken, @"paste your token", @YES], @[@"App", rl_app(), RELAY_APP, @NO], @[@"Version", rl_version(), @"v1", @NO]]);
-        if (got) { rlToken = got[0]; rlApp.choices = one(got[1], @"", @""); rlVer.choices = one(got[2], @"", @""); save_secrets(); rl_refresh(); }
     };
     rlCode.activate = ^{
         if (!rl_join()) { rlHostCode.choices = one(new_code(), @"", @""); rl_refresh(); return; }
         NSArray *got = rl_ask(@"Room Code", @"The code the host gave you, like K7Q-M4P.", @[@[@"Room code", pretty(canon(rv(rlJoinCode))), @"K7Q-M4P", @NO]]);
-        if (got) { rlJoinCode.choices = one(canon(got[0]), @"", @""); rl_refresh(); }
+        if (got) { rlJoinCode.choices = one(canon(got[0]), @"", @""); rlJoinPass = nil; rl_refresh(); }
     };
-    rlStop.activate = ^{
-        NSAlert *a = [NSAlert new]; a.messageText = @"Stop your Edgegap relay?";
-        a.informativeText = @"Anyone still in a game on it is dropped. Edgegap bills a relay while it runs.";
-        [a addButtonWithTitle:@"Stop It"]; [a addButtonWithTitle:@"Cancel"];
-        if ([a runModal] != NSAlertFirstButtonReturn) return;
-        NSString *e = nil; if (!rl_stop_now(&e)) rl_stop_failed(e);
+    rlName.activate = ^{
+        NSArray *got = rl_ask(@"Room Name", @"What everyone sees under Find a Game. Up to 32 letters.", @[@[@"Room name", rl_room_name(), [RELAY_TITLE stringByAppendingString:@" game"], @NO]]);
+        if (got) { NSString *n = got[0]; if (n.length > 32) n = [n substringToIndex:32]; rlName.choices = one(n, @"", @""); rl_refresh(); }
     };
-    if (relay_running && rlToken.length && !getenv("DS_LAUNCHER_SHOT")) {   /* forgotten once Edgegap says it has stopped */
-        NSString *rid = relay_running[@"request_id"], *tok = rlToken;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            NSString *e = nil; NSDictionary *st = eg_status(tok, rid, &e);
-            if (st && [eg_state(st) isEqualToString:@"gone"]) dispatch_async(dispatch_get_main_queue(), ^{ if ([relay_running[@"request_id"] isEqual:rid]) save_running(nil); });
-        });
-    }
+    rlPass.activate = ^{
+        NSArray *got = rl_ask(@"Room Password", @"Friends type this to join your room. Leave it empty for none. Only a scrambled form of it is kept, on this Mac and at the server.",
+                              @[@[@"Password", @"", rv(rlPass).length ? @"(set: type a new one, or leave empty to clear)" : @"(none)", @YES]]);
+        if (got) { NSString *pw = got[0]; rlPass.choices = one(pw.length ? rl_hash(pw) : @"", @"", @""); rl_refresh(); }
+    };
+    rlFind.activate = ^{
+        NSString *addr = rl_address(rv(rlAddr));
+        if (!addr.length) { NSAlert *a = [NSAlert new]; a.messageText = @"Find a Game"; a.informativeText = @"Paste the server's address first: Multiplayer, Server."; [a runModal]; return; }
+        for (;;) {
+            __block NSArray *rooms = nil; __block NSString *err = nil; NSString *build = rl_build_id();
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ NSString *e = nil; rooms = rl_rooms_fetch(addr, build, &e); err = e; dispatch_semaphore_signal(done); });
+            while (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW)) [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            NSAlert *a = [NSAlert new]; a.messageText = @"Find a Game";
+            NSPopUpButton *pick = nil;
+            if (!rooms) a.informativeText = err ?: @"The server didn't answer.";
+            else if (!rooms.count) a.informativeText = [NSString stringWithFormat:@"No public games on %@ right now. A host chooses Listing: Public; or join with a code from a friend.", addr];
+            else {
+                a.informativeText = [NSString stringWithFormat:@"Public games on %@:", addr];
+                pick = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 340, 26) pullsDown:NO];
+                for (NSDictionary *r in rooms)
+                    [pick addItemWithTitle:[NSString stringWithFormat:@"%@ · %@ of %@ players%@ · %@", r[@"name"], r[@"players"], r[@"max"], [r[@"locked"] boolValue] ? @" · password" : @"", pretty(r[@"code"])]];
+                a.accessoryView = pick;
+            }
+            if (pick) [a addButtonWithTitle:@"Join"];
+            [a addButtonWithTitle:@"Look Again"]; [a addButtonWithTitle:@"Cancel"];
+            NSModalResponse r = [a runModal];
+            if (pick && r == NSAlertFirstButtonReturn) {
+                NSDictionary *room = rooms[(NSUInteger)pick.indexOfSelectedItem];
+                NSString *hash = nil;
+                if ([room[@"locked"] boolValue]) {
+                    NSArray *got = rl_ask(@"Password", [NSString stringWithFormat:@"%@ has a password. The host can tell you it.", room[@"name"]], @[@[@"Password", @"", @"", @YES]]);
+                    if (!got) return;
+                    hash = rl_hash(got[0]);
+                }
+                rlJoinCode.choices = one(room[@"code"], @"", @""); rlJoinPass = hash; rl_refresh(); return;
+            }
+            if (r == (pick ? NSAlertSecondButtonReturn : NSAlertFirstButtonReturn)) continue;   /* Look Again */
+            return;
+        }
+    };
     rl_refresh();
-    return @[rlFrom, rlAddr, rlLobby, rlAcct, rlRole, rlCode, rlStop];
+    if (getenv("DS_LAUNCHER_ROOMS")) {                             /* testing: Find a Game's list for the saved server, printed */
+        NSString *e = nil; NSArray *rooms = rl_rooms_fetch(rl_address(rv(rlAddr)), rl_build_id(), &e);
+        if (!rooms) printf("launcher: rooms: error: %s\n", e.UTF8String);
+        for (NSDictionary *r in rooms) printf("launcher: room %s %s/%s locked=%d %s\n", [r[@"code"] UTF8String], [r[@"players"] UTF8String], [r[@"max"] UTF8String], [r[@"locked"] intValue], [r[@"name"] UTF8String]);
+        printf("launcher: rooms: %lu\n", (unsigned long)rooms.count); fflush(stdout); exit(0);
+    }
+    return @[rlAddr, rlRole, rlFind, rlCode, rlList, rlName, rlPass];
 }
 
 /* what the relay said last time, when it went wrong (relay.c's status file in the data folder): for the window's
@@ -260,119 +280,34 @@ static NSString *rl_last_error(NSString *data)
 /* the Multiplayer tile's line */
 static NSString *rl_summary(void)
 {
-    NSString *from = rlFrom.choices[rlFrom.index][@"label"];
-    if (!rl_join()) return [NSString stringWithFormat:@"Online server · %@ · Host room %@", from, pretty(canon(rv(rlHostCode)))];
+    NSString *addr = rl_address(rv(rlAddr)); if (!addr.length) addr = @"no server yet";
+    if (!rl_join()) return [NSString stringWithFormat:@"Online server · %@ · Host %@ room %@%@", addr, rl_public() ? @"public" : @"private", pretty(canon(rv(rlHostCode))), rv(rlPass).length ? @" · password" : @""];
     NSString *j = canon(rv(rlJoinCode));
-    return [NSString stringWithFormat:@"Online server · %@ · Join %@", from, j.length ? [@"room " stringByAppendingString:pretty(j)] : @"the lobby's room"];
+    return [NSString stringWithFormat:@"Online server · %@ · Join %@", addr, j.length ? [@"room " stringByAppendingString:pretty(j)] : @"(no code yet)"];
 }
 
 /* Play: nil, or what is wrong with the Online Server rows */
 static NSString *rl_check(void)
 {
     if (!rl_on()) return nil;
-    NSString *from = rl_from(), *relay = eg_trim(rv(rlAddr));
-    BOOL lobby = [from isEqualToString:@"lobby"], own = [from isEqualToString:@"account"] && !rl_join();
-    if (lobby && (!eg_trim(rv(rlLobby)).length || !rlPass.length)) return @"Type your group's lobby and passphrase: Multiplayer, Lobby.";
-    if (own && !rlToken.length) return @"Paste your Edgegap API token: Multiplayer, Edgegap.";
-    if (!lobby && !own && !relay.length) return @"Paste the relay's address: Multiplayer, Relay.";
-    if (!lobby && !own && ![from isEqualToString:@"fly"] && ![relay containsString:@":"]) return @"An Edgegap relay's address has its port, like name.pr.edgegap.net:31504.";
+    NSString *addr = rl_address(rv(rlAddr));
+    if (!addr.length) return @"Paste the relay's address: Multiplayer, Server.";
+    NSArray *hp = [addr componentsSeparatedByString:@":"];
+    if (hp.count > 2 || (hp.count == 2 && ([hp[1] integerValue] < 1 || [hp[1] integerValue] > 65535))) return @"That address isn't one: name.fly.dev, or host:port.";
     if (!rl_join()) return nil;
     NSString *code = canon(rv(rlJoinCode));
-    if (!code.length && lobby) return nil;                         /* the lobby knows the host's room */
-    if (!code.length) return @"Type the host's room code: Multiplayer, Room Code.";
+    if (!code.length) return @"Pick a game under Find a Game, or type the host's room code: Multiplayer, Room Code.";
     if (!valid_code(code)) return [NSString stringWithFormat:@"A room code is %d letters and digits (no vowels, and no 0, 1 or 5), like K7Q-M4P.", CODE_LEN];
     return nil;
 }
 
-/* Play with the lobby or the player's own account: the relay's address (and, for a joiner with no code typed, the
- * host's room from the lobby). Blocks (a background queue); progress(sentence) as it goes. YES, or NO and *err. */
-static BOOL rl_resolve(BOOL (^cancelled)(void), void (^progress)(NSString *), NSString **err)
-{
-    NSString *from = rl_from(); relay_resolved = code_resolved = nil;
-    if ([from isEqualToString:@"lobby"]) {
-        NSString *url = eg_trim(rv(rlLobby)), *pass = rlPass; NSDictionary *s;
-        if (!rl_join()) {
-            progress(@"Asking the lobby for a relay");
-            if (!(s = eg_lobby_start(url, pass, RELAY_GAME, canon(rv(rlHostCode)), err))) return NO;
-            if (![s[@"status"] isEqual:@"ready"]) progress(@"The lobby is starting a relay near you");
-        } else {
-            progress(@"Asking the lobby where the relay is");
-            if (!(s = eg_lobby_session(url, pass, RELAY_GAME, err))) { if (!*err) *err = @"No relay is running at the lobby yet. The host plays first."; return NO; }
-            if (![s[@"status"] isEqual:@"ready"]) progress(@"The host's relay is still starting");
-        }
-        if (!(s = eg_lobby_wait(url, pass, RELAY_GAME, 600, cancelled, err))) return NO;
-        relay_resolved = s[@"address"]; code_resolved = [s[@"code"] isKindOfClass:NSString.class] ? s[@"code"] : nil;
-        if (rl_join() && !canon(rv(rlJoinCode)).length && !valid_code(canon(code_resolved))) { *err = @"The lobby doesn't know the host's room code. Type it under Room Code."; return NO; }
-        return YES;
-    }
-    if ([from isEqualToString:@"account"] && !rl_join()) {
-        NSString *token = rlToken;
-        if (relay_running) {                                       /* one already running: used again while Edgegap says it is ready */
-            progress(@"Checking your relay");
-            NSString *e = nil; NSDictionary *st = eg_status(token, relay_running[@"request_id"], &e);
-            if (st && [eg_state(st) isEqualToString:@"ready"]) { NSDictionary *ep = eg_endpoint(st, @"gameport", &e); if (ep) { relay_resolved = ep[@"address"]; return YES; } }
-        }
-        progress(@"Finding your public address");
-        NSString *ip = eg_public_ip(err); if (!ip) return NO;
-        progress(@"Asking Edgegap for a relay near you");
-        NSString *rid = eg_deploy(token, rl_app(), rl_version(), @[ip], @[RELAY_GAME, @"launcher"], err);
-        if (!rid) return NO;
-        NSDictionary *pending = @{@"request_id": rid, @"address": @"", @"location": @""};
-        dispatch_sync(dispatch_get_main_queue(), ^{ save_running(pending); });   /* remembered at once: Cancel or a crash still offers to stop it */
-        progress(@"Edgegap is starting your relay");
-        NSDictionary *st = eg_wait_ready(token, rid, 600, cancelled, err); if (!st) return NO;
-        NSDictionary *ep = eg_endpoint(st, @"gameport", err); if (!ep) return NO;
-        relay_resolved = ep[@"address"];
-        NSDictionary *run = @{@"request_id": rid, @"address": ep[@"address"], @"location": ep[@"location"] ?: @""};
-        dispatch_sync(dispatch_get_main_queue(), ^{ save_running(run); });
-    }
-    return YES;
-}
-
-/* Play: the checks, then (for the lobby or the player's own account) a sheet over the window while the relay gets
- * ready, with Cancel; go() once it is. */
+/* Play: the checks, then go() */
 static void rl_play(NSWindow *w, void (^go)(void))
 {
+    (void)w;
     NSString *bad = rl_check();
     if (bad) { NSAlert *a = [NSAlert new]; a.messageText = @"Online Server"; a.informativeText = bad; [a runModal]; return; }
-    NSString *from = rl_from();
-    BOOL fetch = rl_on() && ([from isEqualToString:@"lobby"] || ([from isEqualToString:@"account"] && !rl_join()));
-    if (!fetch) { relay_resolved = code_resolved = nil; go(); return; }
-    NSPanel *sheet = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 420, 128) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
-    NSTextField *label = [NSTextField labelWithString:@"Getting a relay ready"]; label.frame = NSMakeRect(64, 76, 340, 34); label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    NSTextField *sub = [NSTextField labelWithString:@"It can take a minute."]; sub.frame = NSMakeRect(64, 56, 340, 20); sub.textColor = NSColor.secondaryLabelColor;
-    NSProgressIndicator *spin = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(22, 82, 28, 28)]; spin.style = NSProgressIndicatorStyleSpinning; [spin startAnimation:nil];
-    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:nil action:nil]; cancel.frame = NSMakeRect(310, 12, 96, 32); cancel.keyEquivalent = @"\033";
-    for (NSView *x in @[label, sub, spin, cancel]) [sheet.contentView addSubview:x];
-    __block BOOL stopped = NO; __weak NSWindow *ww = w;
-    RLBlockTarget *tgt = [RLBlockTarget new]; tgt.block = ^{ stopped = YES; [ww endSheet:sheet]; };
-    cancel.target = tgt; cancel.action = @selector(fire);
-    objc_setAssociatedObject(cancel, "rl_target", tgt, OBJC_ASSOCIATION_RETAIN);
-    [w beginSheet:sheet completionHandler:nil];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *err = nil;
-        BOOL ok = rl_resolve(^BOOL { return stopped; }, ^(NSString *t) { dispatch_async(dispatch_get_main_queue(), ^{ label.stringValue = t; }); }, &err);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (stopped) {                                         /* cancelled: a relay started for this Play and never used is stopped */
-                if (relay_running && ![relay_running[@"address"] length]) { NSString *e = nil; rl_stop_now(&e); }
-                relay_resolved = code_resolved = nil; return;
-            }
-            [ww endSheet:sheet];
-            if (!ok) {
-                if (relay_running && ![relay_running[@"address"] length]) { NSString *e = nil; rl_stop_now(&e); }   /* never became ready */
-                NSAlert *a = [NSAlert new]; a.messageText = @"Online Server"; a.informativeText = err ?: @"Couldn't get a relay."; [a runModal]; return;
-            }
-            if ([from isEqualToString:@"account"] && !getenv("DS_LAUNCHER_PLAY")) {   /* friends without the lobby need the relay and the room code */
-                NSString *code = pretty(canon(rv(rlHostCode))), *invite = [NSString stringWithFormat:@"Relay %@, room %@", relay_resolved, code];
-                NSAlert *a = [NSAlert new]; a.messageText = @"Your relay is ready";
-                a.informativeText = [NSString stringWithFormat:@"%@%@. Friends choose Server: Edgegap, paste the relay under Relay, and join room %@.",
-                                     relay_resolved, [relay_running[@"location"] length] ? [NSString stringWithFormat:@" (%@)", relay_running[@"location"]] : @"", code];
-                [a addButtonWithTitle:@"Copy and Play"]; [a addButtonWithTitle:@"Play"];
-                if ([a runModal] == NSAlertFirstButtonReturn) { [NSPasteboard.generalPasteboard clearContents]; [NSPasteboard.generalPasteboard setString:invite forType:NSPasteboardTypeString]; }
-            }
-            go();
-        });
-    });
+    go();
 }
 
 /* what the relay compares between host and joiners: the game's executable, the first 16 hex digits of its SHA-256 */
@@ -389,36 +324,24 @@ static NSString *rl_build_id(void)
 static void rl_env(NSString *data)
 {
     static const char *const names[] = {RELAY_ENV("RELAY"), RELAY_ENV("ROOM"), RELAY_ENV("RELAY_CODE"), RELAY_ENV("RELAY_NAME"), RELAY_ENV("RELAY_BUILD"),
-                                        RELAY_ENV("RELAY_STATUS"), "CRASHLOG_PRIVATE"};
+                                        RELAY_ENV("RELAY_STATUS"), RELAY_ENV("RELAY_PUBLIC"), RELAY_ENV("RELAY_PASS"), "CRASHLOG_PRIVATE"};
     for (size_t k = 0; k < sizeof names / sizeof *names; k++) unsetenv(names[k]);
     if (!rl_on()) return;
-    NSString *relay = relay_resolved ?: eg_trim(rv(rlAddr));
-    if ([rl_from() isEqualToString:@"fly"] && ![relay containsString:@"."] && ![relay containsString:@":"]) relay = [relay stringByAppendingString:@".fly.dev"];   /* a bare Fly app name */
+    NSString *relay = rl_address(rv(rlAddr));
     setenv(RELAY_ENV("RELAY"), relay.UTF8String, 1);
     if (!rl_join()) { setenv(RELAY_ENV("ROOM"), "host", 1); setenv(RELAY_ENV("RELAY_CODE"), canon(rv(rlHostCode)).UTF8String, 1); }
-    else setenv(RELAY_ENV("ROOM"), (canon(rv(rlJoinCode)).length ? canon(rv(rlJoinCode)) : canon(code_resolved)).UTF8String, 1);
-    setenv(RELAY_ENV("RELAY_NAME"), RELAY_TITLE.UTF8String, 1);
+    else setenv(RELAY_ENV("ROOM"), canon(rv(rlJoinCode)).UTF8String, 1);
+    setenv(RELAY_ENV("RELAY_NAME"), rl_room_name().UTF8String, 1);
+    if (!rl_join() && rl_public()) setenv(RELAY_ENV("RELAY_PUBLIC"), "1", 1);
+    NSString *pass = rl_join() ? rlJoinPass : rv(rlPass);
+    if (pass.length == 16) setenv(RELAY_ENV("RELAY_PASS"), pass.UTF8String, 1);
     setenv(RELAY_ENV("RELAY_BUILD"), rl_build_id().UTF8String, 1);
     setenv(RELAY_ENV("RELAY_STATUS"), [data stringByAppendingPathComponent:@"relay-status.txt"].UTF8String, 1);
-    NSMutableArray *priv = [NSMutableArray array];                 /* the crash log keeps the relay and the lobby out of a report */
-    for (NSString *addr in @[relay, eg_trim(rv(rlAddr)), eg_trim(rv(rlLobby))]) {
-        if (!addr.length) continue;
-        [priv addObject:addr];
-        NSString *h = [addr containsString:@"://"] ? [NSURL URLWithString:addr].host : [addr componentsSeparatedByString:@":"].firstObject;
+    NSMutableArray *priv = [NSMutableArray array];                 /* the crash log keeps the relay out of a report */
+    if (relay.length) {
+        [priv addObject:relay];
+        NSString *h = [relay componentsSeparatedByString:@":"].firstObject;
         if (h.length && ![h isEqualToString:@"localhost"] && ![h hasPrefix:@"127."]) [priv addObject:h];
     }
     setenv("CRASHLOG_PRIVATE", [priv componentsJoinedByString:@"\n"].UTF8String, 1);
-}
-/* main.m, once the game's own process is started: with a relay running on the player's account, this one waits (no
- * window, no Dock icon) for the game to end, then offers to stop the relay. Otherwise it returns at once. */
-void ds_launcher_watch(pid_t pid)
-{
-    if (!relay_running || !rl_on() || getenv("DS_TEST") || getenv("DS_LAUNCHER_SHOT")) return;
-    [launch_anim invalidate]; launch_anim = nil; [launch_window orderOut:nil]; launch_window = nil;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    int st = 0; pid_t r; while ((r = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
-    if (r < 0) while (kill(pid, 0) == 0 || errno == EPERM) usleep(500000);   /* not this process's child: watched until it is gone */
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    relay_running = read_running();                                /* (stopped from somewhere else meanwhile: nothing to offer) */
-    rl_offer_stop();
 }

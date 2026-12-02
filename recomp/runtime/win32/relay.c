@@ -10,7 +10,8 @@
  *   joiner: a thread listens on 127.0.0.1:D2_RELAY_LOCAL_PORT (4010) from the first WSAStartup; the Join Game list
  *           shows the room (d2net.c), and picking it types 127.0.0.1 into the game's address box: a connect to port
  *           4000 anywhere is sent to that listener, and carried to the room's host.
- * D2_RELAY_NAME (the host's name), D2_RELAY_BUILD (the first 16 hex digits of Game.exe's SHA-256: the relay keeps
+ * D2_RELAY_NAME (the room's name), D2_RELAY_PUBLIC (set: the room is in the relay's room list), D2_RELAY_PASS (the
+ * hash of the room's password, the host's or the one a joiner was told), D2_RELAY_BUILD (the first 16 hex digits of Game.exe's SHA-256: the relay keeps
  * different builds apart) and D2_RELAY_STATUS (a file rewritten with key=value lines: state, room, players, message)
  * come from the launch window too.
  * The pumps never block on a send: each connection has a queue, and a side whose queue is past HIGH is not read until
@@ -318,8 +319,11 @@ static void *host_main(void *arg)
     status("state=connecting\n");
     net_sock r = dial(why, sizeof why);
     if (r == NET_BAD) { status("state=error\nmessage=%s\n", why); return 0; }
-    char hello[200]; snprintf(hello, sizeof hello, "D2R1 host %s %s %s", build_id(), cfg("D2_RELAY_CODE") ? cfg("D2_RELAY_CODE") : "*",
-                              cfg("D2_RELAY_NAME") ? cfg("D2_RELAY_NAME") : "player");
+    /* the room's listing: "pub" (in the relay's room list) or "priv" (its code only), ":<password hash>" when it has a
+     * password; then the room's name */
+    const char *pass = cfg("D2_RELAY_PASS");
+    char hello[200]; snprintf(hello, sizeof hello, "D2R1 host %s %s %s%s%s %.32s", build_id(), cfg("D2_RELAY_CODE") ? cfg("D2_RELAY_CODE") : "*",
+                              cfg("D2_RELAY_PUBLIC") ? "pub" : "priv", pass ? ":" : "", pass ? pass : "", cfg("D2_RELAY_NAME") ? cfg("D2_RELAY_NAME") : "player");
     if (send_frame(r, R_HELLO, 0, hello, strlen(hello)) || !readable(r, DIAL_MS) || read_frame(r, &kind, &peer, buf, &n) || kind != R_ROOM) {
         if (kind == R_ERROR) status("state=error\nmessage=%.*s\n", (int)n, (char *)buf);
         else status("state=error\nmessage=the relay did not answer\n");
@@ -365,7 +369,7 @@ static void *join_pump(void *arg)
     status("state=connecting\nroom=%s\n", room);
     net_sock r = dial(why, sizeof why);
     if (r == NET_BAD) { status("state=error\nroom=%s\nmessage=%s\n", room, why); net_close(loc); return 0; }
-    char hello[200]; snprintf(hello, sizeof hello, "D2R1 join %s %s", room, build_id());
+    char hello[200]; snprintf(hello, sizeof hello, "D2R1 join %s %s %s", room, build_id(), cfg("D2_RELAY_PASS") ? cfg("D2_RELAY_PASS") : "-");
     if (send_frame(r, R_HELLO, 0, hello, strlen(hello)) || !readable(r, DIAL_MS) || read_frame(r, &kind, &peer, buf, &n) || kind != R_OPEN) {
         if (kind == R_ERROR) status("state=error\nroom=%s\nmessage=%.*s\n", room, (int)n, (char *)buf);
         else status("state=error\nroom=%s\nmessage=the relay did not answer\n", room);

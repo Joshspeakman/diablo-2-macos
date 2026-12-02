@@ -189,7 +189,7 @@ with the remastered Direct3D picture, and the original look is a few switches aw
 | Display → Glide Glow | **Off** (original lighting) · Subtle · Strong: optional colored bloom around bright world details, only with Glide / 3dfx |
 | Display → Notch (only on a display with a notch) | **Hide the Notch** (the picture below the camera, in macOS full screen) · Around the Notch (the whole display, the camera over the picture's top centre) |
 | Multiplayer → Type | **Internet (Game List)** (the Battle.net buttons lead to the online game list) · LAN (Classic) (the game's own TCP/IP, as it was: type the host's address) · Online Server (through a relay on Fly.io or Edgegap: no ports to open; its rows below) |
-| Multiplayer → Server, Relay, Lobby, Edgegap, Room, Room Code | Online Server only: where the relay is (Fly.io, Edgegap, Edgegap Lobby or Your Edgegap), its address (paste it), host or join, and the room code ([docs/D2-RELAY.md](docs/D2-RELAY.md)) |
+| Multiplayer → Server, Room, Room Code, Listing, Room Name, Password, Find a Game | Online Server only: the relay's address (paste it), host or join, the room code; a host's room Private or Public (listed under Find a Game), its name and an optional password; a joiner's Find a Game lists the server's public rooms ([docs/D2-RELAY.md](docs/D2-RELAY.md)) |
 | Multiplayer → Group | **Public** (anyone with this port sees your hosted games) · Private: *name* (press to set a group name: only copies with the same name see each other's games) |
 | Multiplayer → Router | **Open Port When Hosting** (asks your router, by UPnP or NAT-PMP, for TCP and UDP 4000 while you host) · Leave Router Alone (forward them yourself) |
 | Updates | the downloaded app: whether a newer release is out, and pressing it installs that release; an app built from source: whether a newer commit of its branch is on GitHub, and pressing it rebuilds the app from it (see [Updating](#updating)) |
@@ -261,11 +261,11 @@ The launch window's **Multiplayer → Type** picks how games are found:
   would. The TCP/IP screen's "Your IP Address" shows your public address (your router's), which is what other
   players need.
 - **Online Server**: the same games through a relay, so nobody forwards a port or opens a firewall. No relay is built
-  in: under **Server** choose Fly.io or Edgegap and paste the relay's address, or **Edgegap Lobby** (your group's lobby
-  starts one; no account needed), or **Your Edgegap** (hosting starts one near you on your own Edgegap account, and
-  the game ending offers to stop it). **Room**: host, and tell friends the **Room Code**, or join with the host's.
-  In the game, Host Game as usual; Join Game lists the room. Running a relay, and everything else:
-  [docs/D2-RELAY.md](docs/D2-RELAY.md).
+  in and the launcher holds no account or key: someone in the group runs a relay (the **game-servers** repository has
+  it, with guides for Fly.io and Edgegap) and everyone pastes its address under **Server**. **Room**: host, and tell
+  friends the **Room Code** (or make the room **Public** so it shows under **Find a Game**, with a **Password** if you
+  like), or join with the host's code or from Find a Game. In the game, Host Game as usual; Join Game lists the room.
+  Everything else: [docs/D2-RELAY.md](docs/D2-RELAY.md).
 - **LAN (Classic)**: the game's own TCP/IP, as it was. Host Game on one Mac; on the others Join Game and type the
   host's address (its TCP/IP screen shows it). Nothing of the list runs: no DHT, no router, nothing listening on
   UDP 4000.
