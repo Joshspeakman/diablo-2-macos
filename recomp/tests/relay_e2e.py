@@ -5,6 +5,7 @@ sends two games' worth of bytes through the room, then a joiner with a wrong cod
 
   cc -O1 -I runtime -I runtime/win32 -o /tmp/relay_harness tests/relay_harness.c runtime/win32/relay.c -pthread
   python3 tests/relay_e2e.py /tmp/relay_harness          (from recomp/)
+  RELAY_E2E_ADDR=host:port python3 tests/relay_e2e.py ... (against a running relay instead, e.g. one on Edgegap)
 """
 import os
 import socket
@@ -27,10 +28,11 @@ def main():
     harness = os.path.abspath(sys.argv[1])
     tmp = tempfile.mkdtemp(prefix='d2relay-e2e-')
     rp, gp, lp = free_port(), free_port(), free_port()
-    relay = subprocess.Popen([sys.executable, '-u', RELAY, '--port', str(rp), '--host', '127.0.0.1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    remote = os.environ.get('RELAY_E2E_ADDR', '').strip()
+    relay = None if remote else subprocess.Popen([sys.executable, '-u', RELAY, '--port', str(rp), '--host', '127.0.0.1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.7)
-        base = dict(os.environ, D2_RELAY=f'127.0.0.1:{rp}', D2_RELAY_BUILD='0123456789abcdef')
+        base = dict(os.environ, D2_RELAY=remote or f'127.0.0.1:{rp}', D2_RELAY_BUILD='0123456789abcdef')
         host = subprocess.Popen([harness, 'host', '8'], env=dict(base, D2_ROOM='host', D2_RELAY_CODE='K7QM4P', D2_RELAY_NAME='Tester',
                                                                  D2_RELAY_GAME_PORT=str(gp), D2_RELAY_STATUS=f'{tmp}/host.txt'),
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -49,8 +51,9 @@ def main():
         assert wrong.returncode != 0 and 'no such room' in said, said
         print('relay e2e: OK (host bound to loopback, two joins carried both ways, a wrong room refused, the room closed with the game)')
     finally:
-        relay.terminate()
-        relay.wait(timeout=10)
+        if relay:
+            relay.terminate()
+            relay.wait(timeout=10)
 
 
 if __name__ == '__main__':
