@@ -14,6 +14,12 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 
+/* the online relay (relay.c): on with D2_RELAY and D2_ROOM, else these change nothing */
+void relay_bind_loopback(struct sockaddr_in *a);
+void relay_connect_target(struct sockaddr_in *a);
+void relay_listen(uint32_t s, uint16_t port);
+void relay_closed(uint32_t s);
+
 #define INVALID_SOCKET_ 0xffffffffu
 #define SOCKET_ERROR_ 0xffffffffu
 enum { MAXS = 256, SBASE = 0x1000 };
@@ -90,6 +96,7 @@ IMPL(wsock32, ord3)                                     /* closesocket(s) */
     SOCK(ARG(0), 1);
     if (getenv("W32_NETLOG")) fprintf(stderr, "net: close %x (fd %d)\n", ARG(0), fd);
     if (ARG(0) == game_listener) { game_listener = 0; d2net_hosting(0, 4000); }   /* the hosted game has ended */
+    relay_closed(ARG(0));                                                          /* (and its room on the relay) */
     pthread_mutex_lock(&s_lock); S[ARG(0) - SBASE].fd = 0; pthread_mutex_unlock(&s_lock);
     close(fd); RET(0, 1);
 }
@@ -97,6 +104,7 @@ IMPL(wsock32, ord2)                                     /* bind(s, addr, len) */
 {
     SOCK(ARG(0), 3); struct sockaddr_in a; if (!to_host(ARG(1), ARG(2), &a)) RET(fail(c, 10014), 3);
     if (getenv("W32_NETLOG")) { char ip[32]; inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip); fprintf(stderr, "net: bind %x to %s:%u (fd %d)\n", ARG(0), ip, ntohs(a.sin_port), fd); }
+    relay_bind_loopback(&a);                            /* through the relay: nothing listens beyond this Mac */
     if (bind(fd, (struct sockaddr *)&a, sizeof a)) RET(fail_errno(c), 3);
     RET(0, 3);
 }
@@ -131,6 +139,7 @@ IMPL(wsock32, ord4)                                     /* connect(s, addr, len)
       if (!(b && atoi(b)) && ((h >> 8) == 0xcf5257u || p == 6112 || p == 6113)) RET(fail(c, 10061), 3); }   /* WSAECONNREFUSED */
     if (a.sin_addr.s_addr != htonl(INADDR_LOOPBACK) && (own_address(a.sin_addr) || (a.sin_addr.s_addr && a.sin_addr.s_addr == d2net_public_ip())))
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);                   /* also the public address the host shows (d2net.c) */
+    relay_connect_target(&a);                                         /* joining through the relay: its room */
     if (getenv("W32_NETLOG")) { char ip[32]; inet_ntop(AF_INET, &a.sin_addr, ip, sizeof ip); fprintf(stderr, "net: connect %x to %s:%u (fd %d)\n", ARG(0), ip, ntohs(a.sin_port), fd); }
     if (connect(fd, (struct sockaddr *)&a, sizeof a)) {
         int e = errno;
@@ -147,6 +156,7 @@ IMPL(wsock32, ord13)                                    /* listen(s, backlog) */
     {   /* the game's TCP port: a hosted game, for the game list (d2net.c) */
         struct sockaddr_in a; socklen_t l = sizeof a;
         if (!getsockname(fd, (struct sockaddr *)&a, &l) && ntohs(a.sin_port) == 4000) { game_listener = ARG(0); d2net_hosting(1, 4000); }
+        if (!getsockname(fd, (struct sockaddr *)&a, &l)) relay_listen(ARG(0), ntohs(a.sin_port));   /* hosting: the room */
     }
     RET(0, 2);
 }

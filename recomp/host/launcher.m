@@ -33,6 +33,7 @@ typedef struct { NSString *value, *label, *note; } Choice;
 @interface DSRow : NSObject
 @property NSString *title; @property NSArray<NSDictionary *> *choices; @property NSInteger index;
 @property (copy) void (^activate)(void);     /* a row that opens something instead of cycling (Mods) */
+@property (copy) BOOL (^shown)(void);        /* a row shown only for some choices (Online Server's); nil: always */
 @end
 @implementation DSRow @end
 
@@ -123,7 +124,14 @@ enum { NBOTTOM = 4 };
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
-- (NSArray<DSRow *> *)rows { return self.open >= 0 ? self.sections[self.open].rows : self.top; }
+- (NSArray<DSRow *> *)rows
+{
+    if (self.open < 0) return self.top;
+    NSMutableArray *a = [NSMutableArray array];                       /* the open group's rows shown now */
+    for (DSRow *r in self.sections[self.open].rows) if (!r.shown || r.shown()) [a addObject:r];
+    return a;
+}
+- (void)clampFocus { NSInteger n = (NSInteger)self.rows.count; if (self.focus >= n) self.focus = MAX(0, n - 1); }
 - (NSInteger)firstTile { return (NSInteger)self.top.count; }
 - (NSInteger)firstBottom { return (NSInteger)self.top.count + (NSInteger)self.sections.count; }
 - (NSInteger)items { return self.open >= 0 ? (NSInteger)self.rows.count : self.firstBottom + NBOTTOM; }   /* what the keyboard moves between */
@@ -138,7 +146,12 @@ enum { NBOTTOM = 4 };
 - (NSRect)playRect { CGFloat W = self.bounds.size.width; return NSMakeRect(W - 48 - 236, 566, 236, 58); }
 - (NSRect)quitRect { CGFloat W = self.bounds.size.width; return NSMakeRect(W - 48 - 236 - 14 - 176, 568, 176, 54); }
 - (NSRect)flyRect { NSRect b = self.bounds; return NSMakeRect(48, 34, b.size.width - 96, 516); }   /* an open group's panel, above Back and Play */
-- (NSRect)rowRect:(NSInteger)k { NSRect f = self.flyRect; return NSMakeRect(f.origin.x + 44, f.origin.y + 80 + 68 * k, f.size.width - 88, 60); }
+- (NSRect)rowRect:(NSInteger)k   /* 68 points apart; closer when more than six rows are shown (a host's Online Server) */
+{
+    NSRect f = self.flyRect; NSInteger n = self.open >= 0 ? (NSInteger)self.rows.count : 0;
+    CGFloat step = n > 6 ? floor((f.size.height - 92) / n) : 68;
+    return NSMakeRect(f.origin.x + 44, f.origin.y + 80 + step * k, f.size.width - 88, MIN(60, step - 4));
+}
 - (NSRect)arrow:(NSInteger)k right:(BOOL)right { NSRect r = [self rowRect:k]; return NSMakeRect(right ? NSMaxX(r) - 34 : NSMaxX(r) - 340, r.origin.y + 4, 30, 30); }
 - (NSRect)valueRect:(NSInteger)k { NSRect r = [self rowRect:k]; return NSMakeRect(NSMaxX(r) - 304, r.origin.y + 7, 266, 30); }
 /* the rect of a keyboard place at the top level */
@@ -202,15 +215,16 @@ enum { NBOTTOM = 4 };
     if (h >= HIT_CARD) { self.focus = 0; [self chooseCard:h - HIT_CARD]; return; }
     if (h >= HIT_SECTION) { [self openSection:h - HIT_SECTION]; return; }
     NSInteger k = h / 10; self.focus = k;
-    if (self.rows[k].activate) { self.rows[k].activate(); self.needsDisplay = YES; return; }
+    if (self.rows[k].activate) { self.rows[k].activate(); [self clampFocus]; self.needsDisplay = YES; return; }
     [self step:k by:(h % 10 == 0) ? -1 : 1];
 }
 - (void)step:(NSInteger)k by:(NSInteger)dir
 {
     DSRow *r = self.rows[k]; NSInteger n = (NSInteger)r.choices.count;
-    if (r.activate) { r.activate(); self.needsDisplay = YES; return; }
+    if (r.activate) { r.activate(); [self clampFocus]; self.needsDisplay = YES; return; }
     r.index = (r.index + dir + n) % n; self.needsDisplay = YES;
     if (self.onChange) self.onChange();
+    [self clampFocus];
 }
 /* one step from the keyboard or a controller. An open group: up and down move between its rows, left and right change
  * the row. The top level: the cards (left and right choose), the tiles and the buttons along their rows (round), up and
@@ -227,7 +241,7 @@ enum { NAV_LEFT = 1, NAV_RIGHT, NAV_UP, NAV_DOWN, NAV_OK, NAV_BACK, NAV_PLAY };
         case NAV_UP: self.focus = (self.focus + rc - 1) % rc; return;
         case NAV_DOWN: self.focus = (self.focus + 1) % rc; return;
         case NAV_LEFT: case NAV_RIGHT: [self step:self.focus by:n == NAV_LEFT ? -1 : 1]; return;
-        case NAV_OK: if (self.rows[self.focus].activate) { self.rows[self.focus].activate(); return; } [self closeSection]; return;
+        case NAV_OK: if (self.rows[self.focus].activate) { self.rows[self.focus].activate(); [self clampFocus]; return; } [self closeSection]; return;
         }
         return;
     }
@@ -727,7 +741,8 @@ static NSArray<NSDictionary *> *zoom_choices(void)
 static NSArray<NSDictionary *> *mp_choices(void)
 {
     return @[@{@"value": @"internet", @"label": @"Internet (Game List)", @"note": @"Join from a list of hosted games; Battle.net leads here"},
-             @{@"value": @"lan", @"label": @"LAN (Classic)", @"note": @"The game's own TCP/IP: type the host's address"}];
+             @{@"value": @"lan", @"label": @"LAN (Classic)", @"note": @"The game's own TCP/IP: type the host's address"},
+             @{@"value": @"relay", @"label": @"Online Server", @"note": @"Through a relay on Fly.io or Edgegap: no ports to open"}];
 }
 static NSArray<NSDictionary *> *group_choice(NSString *g)
 {
@@ -773,7 +788,7 @@ static void apply(NSDictionary<NSString *, NSString *> *v)
     if (accelerated && v[@"zoom"] && ![v[@"zoom"] isEqualToString:@"1"]) setenv("D2_ZOOM_MAX", v[@"zoom"].UTF8String, 1); else unsetenv("D2_ZOOM_MAX");
     setenv("D2_MULTIPLAYER", (v[@"multiplayer"] ?: @"internet").UTF8String, 1);
     if (v[@"group"].length) setenv("D2_P2P_GROUP", v[@"group"].UTF8String, 1); else unsetenv("D2_P2P_GROUP");
-    if ([v[@"multiplayer"] isEqualToString:@"lan"] || [v[@"router"] isEqualToString:@"off"]) setenv("DS_NO_PORTMAP", "1", 1);
+    if ([v[@"multiplayer"] isEqualToString:@"lan"] || [v[@"multiplayer"] isEqualToString:@"relay"] || [v[@"router"] isEqualToString:@"off"]) setenv("DS_NO_PORTMAP", "1", 1);
     setenv("DSR_FILTER", v[@"scaling"].UTF8String, 1);
     setenv("DS_NOTCH", v[@"notch"].UTF8String, 1);
 }
@@ -900,6 +915,32 @@ static BOOL update_run(NSWindow *parent, NSString *updater, NSString *branch, NS
 /* Shows the launch window (modal) unless DS_NO_LAUNCHER is set; returns 0 to quit, 1 to play.
  * DS_LAUNCHER_SHOT=<png> renders it to an image instead (development; DS_LAUNCHER_PAGE: a group opened). */
 static NSWindow *launch_window; static NSTimer *launch_anim;   /* the launch window, up until the game's window shows */
+/* Cut, Copy, Paste and Select All in the launcher's text boxes (a relay's address, a room code): Cocoa gives a text field
+ * those keys only through an Edit menu, and the app has none until the game sets its own */
+static void launcher_edit_menu(NSString *app)
+{
+    NSMenu *bar = [NSMenu new];
+    NSMenuItem *ai = [NSMenuItem new]; NSMenu *am = [NSMenu new]; ai.submenu = am; [bar addItem:ai];
+    [am addItemWithTitle:[@"Quit " stringByAppendingString:app] action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *ei = [NSMenuItem new]; NSMenu *em = [[NSMenu alloc] initWithTitle:@"Edit"]; ei.submenu = em; [bar addItem:ei];
+    [em addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [em addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [em addItem:NSMenuItem.separatorItem];
+    [em addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [em addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [em addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [em addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSApp.mainMenu = bar;
+}
+/* Online Server (the Multiplayer panel): the relay rows and Play's part, shared with the other ports' launchers */
+#define RELAY_ENV(x) "D2_" x
+#define RELAY_TITLE @"Diablo II"
+#define RELAY_EXE @"Game.exe"
+#define RELAY_HOST_NOTE @"Host Game in the game; friends join with your room code"
+#define RELAY_JOIN_NOTE @"Join Game in the game picks the room"
+#define RELAY_MAGIC @"D2R1"
+#define RELAY_PORT @"4000"
+#include "launcher_relay.m"
 void ds_launcher_game_shown(void)
 {
     [launch_anim invalidate]; launch_anim = nil;
@@ -926,8 +967,8 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     DSRow *crashRow = [DSRow new]; crashRow.title = @"Crash Log"; crashRow.choices = crashlog_choices(); crashRow.index = crashlog_pref_on(saved) ? 0 : 1;
     DSSection *crashSec = [DSSection new]; crashSec.title = @"Crash Log"; crashSec.rows = @[crashRow]; crashSec.caption = CRASHLOG_CAPTION;
     crashSec.summary = ^NSString * { return crashRow.index ? @"Off · No log is kept" : @"On · Nothing personal; sent only if you choose"; };
-    NSDictionary<NSString *, DSRow *> *rows = @{@"video": video, @"view": view, @"resolution": res, @"textures": texr, @"fps": fpsr, @"width": widr, @"zoom": zoomr,
-                                                @"scaling": scale, @"glow": glow, @"notch": notch, @"multiplayer": mp, @"group": grp, @"router": rtr, CRASHLOG_KEY: crashRow};
+    NSMutableDictionary<NSString *, DSRow *> *rows = [@{@"video": video, @"view": view, @"resolution": res, @"textures": texr, @"fps": fpsr, @"width": widr, @"zoom": zoomr,
+                                                @"scaling": scale, @"glow": glow, @"notch": notch, @"multiplayer": mp, @"group": grp, @"router": rtr, CRASHLOG_KEY: crashRow} mutableCopy];
     const char *shot = getenv("DS_LAUNCHER_SHOT");
     if (getenv("DS_NO_LAUNCHER") && !shot) {
         if (saved.count) apply(chosen(rows));
@@ -942,9 +983,12 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     upd.choices = update_choice(ustate, branch, built, nil);
     BOOL shotMode = shot != NULL;
     DSSection *display = [DSSection new], *d3dSec = [DSSection new], *updSec = [DSSection new], *mpSec = [DSSection new];
-    mpSec.title = @"Multiplayer"; mpSec.rows = @[mp, grp, rtr];
+    NSArray<DSRow *> *online = rl_rows(saved, rows, mp, game_dir);    /* Online Server's rows (launcher_relay.m) */
+    grp.shown = rtr.shown = ^BOOL { return !rl_on(); };
+    mpSec.title = @"Multiplayer"; mpSec.rows = [[@[mp] arrayByAddingObjectsFromArray:online] arrayByAddingObjectsFromArray:@[grp, rtr]];
     __weak DSRow *wmp = mp, *wrtr = rtr;
     mpSec.summary = ^NSString * {
+        if (rl_on()) return rl_summary();
         if ([wmp.choices[wmp.index][@"value"] isEqualToString:@"lan"]) return @"LAN (Classic): type the host's address";
         NSString *g = wg.choices[0][@"value"];
         return [NSString stringWithFormat:@"Internet game list · %@ · %@", g.length ? @"Private group" : @"Public", wrtr.index ? @"Router left alone" : @"Port opened when hosting"];
@@ -961,6 +1005,8 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     display.title = @"Display"; display.rows = notch_height() > 0 ? @[scale, notch, glow] : @[scale, glow];
     updSec.title = @"Updates"; updSec.summary = ^NSString * { NSDictionary *c = upd.choices[upd.index]; return [c[@"note"] length] ? [NSString stringWithFormat:@"%@ · %@", c[@"label"], c[@"note"]] : c[@"label"]; };
     DSLaunchView *v = [[DSLaunchView alloc] initWithFrame:NSMakeRect(0, 0, 980, 660)];
+    rlView = v; v.onChange = ^{ rl_refresh(); };                     /* a Room change: the rows' words again */
+    if (rl_on() && rl_last_error(data)) v.note = [@"Last game, the online server: " stringByAppendingString:rl_last_error(data)];
     v.top = @[video]; v.sections = @[display, d3dSec, mpSec, updSec, crashSec]; v.open = -1; v.hover = v.pressed = HIT_NONE;
     v.onSaves = ^{   /* the game's own saves folder (made if the game hasn't yet) */
         NSString *sv = [data stringByAppendingPathComponent:@"drive_c/Users/player/Saved Games/Diablo II"];
@@ -1068,17 +1114,19 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         return 0;
     }
 
+    launcher_edit_menu(@"Diablo II");
     NSWindow *w = [[NSWindow alloc] initWithContentRect:v.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
                                                 backing:NSBackingStoreBuffered defer:NO];
     w.releasedWhenClosed = NO;   /* ARC owns it: AppKit's default would release it again when the close button closes it (a crash on exit) */
     w.titlebarAppearsTransparent = YES; w.titleVisibility = NSWindowTitleHidden; w.movableByWindowBackground = YES; w.title = @"Diablo II";
     w.backgroundColor = NSColor.blackColor; w.contentView = v; [w center]; [w makeFirstResponder:v];
     __block int result = 0;
-    v.onPlay = ^{ result = 1; [NSApp stopModal]; };
+    __weak NSWindow *ww = w;
+    v.onPlay = ^{ rl_play(ww, ^{ result = 1; [NSApp stopModal]; }); };   /* Online Server: its checks first */
     v.onQuit = ^{ result = 0; [NSApp stopModal]; };
     [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:w queue:nil usingBlock:^(NSNotification *n) { (void)n; [NSApp stopModal]; }];
-    [NSApp activateIgnoringOtherApps:YES];
-    [w makeKeyAndOrderFront:nil];
+    if (getenv("DS_LAUNCHER_PLAY")) [w orderFront:nil];               /* a test's window: never takes the keyboard from whoever is at the Mac */
+    else { [NSApp activateIgnoringOtherApps:YES]; [w makeKeyAndOrderFront:nil]; }
     /* the animation, 60 times a second (in the modal loop's mode too); a controller: the d-pad or the left stick moves
      * (held: repeats), A chooses, B goes back, Start plays */
     double t0 = CACurrentMediaTime(); __block int held = 0; __block double next = 0; __block uint32_t was = 0;
@@ -1111,5 +1159,13 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
     NSDictionary *values = chosen(rows);
     [values writeToFile:plistPath atomically:YES];
     apply(values);
+    rl_env(data);                                                      /* the relay's settings, for the game's process */
+    if (getenv("DS_LAUNCHER_DRYRUN")) {                                /* testing: what the game would be given, and no game */
+        for (NSString *n in @[@"D2_MULTIPLAYER", @"DS_NO_PORTMAP", @"D2_RELAY", @"D2_ROOM", @"D2_RELAY_CODE", @"D2_RELAY_BUILD", @"D2_RELAY_STATUS", @"D2_RELAY_NAME", @"D2_RELAY_PUBLIC", @"D2_RELAY_PASS"])
+            printf("launcher: %s=%s\n", n.UTF8String, getenv(n.UTF8String) ?: "(unset)");
+        printf("launcher: CRASHLOG_PRIVATE lines=%lu\n", (unsigned long)[@(getenv("CRASHLOG_PRIVATE") ?: "") componentsSeparatedByString:@"\n"].count);
+        fflush(stdout);
+        return 0;
+    }
     return result;
 }

@@ -70,9 +70,12 @@ static int udp_socket(uint16_t port)
     return s;
 }
 
-static int list_on(void) { const char *m = getenv("D2_MULTIPLAYER"); return !(m && !strcmp(m, "lan")); }
+/* Through the online relay (relay.c) the list, the DHT, the router and UDP 4000 are all off: the Join Game list shows
+ * the room instead, at 127.0.0.1 (a connect to port 4000 goes to the relay's local listener) */
+int relay_on(void); int relay_joining(void); const char *relay_room(void);
+static int list_on(void) { const char *m = getenv("D2_MULTIPLAYER"); return !(m && !strcmp(m, "lan")) && !relay_on(); }
 void (*w32_host_game_list)(int open);
-void d2net_join_screen(int open) { if (list_on() && w32_host_game_list) w32_host_game_list(open); }
+void d2net_join_screen(int open) { if ((list_on() || relay_joining()) && w32_host_game_list) w32_host_game_list(open); }
 
 /* ---- this Mac's public address (Internet): what the game's Host Game screen shows players to type ---- */
 static uint32_t pub_cached;
@@ -226,6 +229,7 @@ static void *search_thread(void *arg)
 /* start (on = 1) or stop looking for games (the Join Game screen) */
 void d2net_search(int on)
 {
+    if (relay_on()) return;                             /* the relay's room only (d2net_games) */
     group_init();
     pthread_mutex_lock(&lock);
     if (on == searching) { pthread_mutex_unlock(&lock); return; }
@@ -239,6 +243,12 @@ void d2net_search(int on)
 int d2net_games(D2NetGame *out, int cap)
 {
     double t = now_s(); int n = 0;
+    if (relay_joining()) {                              /* the room, joined through the relay's listener on this Mac */
+        if (cap < 1) return 0;
+        memset(out, 0, sizeof *out); out->ip = htonl(INADDR_LOOPBACK); out->port = D2NET_PORT; out->seen = t;
+        snprintf(out->name, sizeof out->name, "Room %s", relay_room() ? relay_room() : "");
+        return 1;
+    }
     pthread_mutex_lock(&lock);
     for (int k = 0; k < ngames && n < cap; k++) if (t - games[k].seen < 10) out[n++] = games[k];
     pthread_mutex_unlock(&lock);
