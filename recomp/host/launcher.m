@@ -6,8 +6,11 @@
 //   backdrop.png, logo.png  the main menu's backdrop and the Diablo II logo, decoded from the front end's DC6 sprites
 //   scene-<n>.jpg           frames of the game's cinematics (d2video.mpq, d2xvideo.mpq; with ffmpeg): the slides
 //   portrait.jpg            the Dark Wanderer walking out of the fire: the framed portrait
+// Sharper over those, fetched once from LaunchBox's games database into <data>/art (when online):
+//   lb-logo.png             the Diablo II logo (in place of logo.png)
+//   lb-box-front.jpg        the box's hooded face: the framed portrait (in place of portrait.jpg)
 // Nothing from the game is stored in this project; without the art the window falls back to plain colours and a drawn
-// title (Diablo II is sold by no store with art to fetch).
+// title.
 // Development: DS_LAUNCHER_SHOT=<png> renders the window (twice its size) and returns (DS_LAUNCHER_PAGE=<n> a group
 // opened, DS_LAUNCHER_FOCUS=<n> the keyboard focus on place n, DS_LAUNCHER_TIME=<s> the animation's clock,
 // DS_LAUNCHER_ART=<folder> the art from there only, DS_LAUNCHER_TIMING=1 what a frame costs drawn offscreen, or in the
@@ -1018,6 +1021,36 @@ int ds_launcher_run(const char *game_dir, const char *data_dir)
         for (NSUInteger k = 0; k < video.choices.count; k++) [cards addObject:sc.count ? sc[(k * 3 + 2) % sc.count] : (id)NSNull.null];
         v.cards = cards;
     }
+    /* sharper than the game's own (its 344-pixel logo, the portrait a 219x292 piece of a movie): the Diablo II logo and the
+     * box's hooded face, fetched once into <data>/art from LaunchBox's games database; without them, the game's own above */
+    NSDictionary<NSString *, NSString *> *store = @{@"lb-logo.png": @"https://images.launchbox-app.com/ebba88d4-6f8f-4c5e-86b8-01d19b676472.png",
+                                                    @"lb-box-front.jpg": @"https://images.launchbox-app.com/d1fe0aa2-755f-4b13-ba78-a906b8ca39bb.jpg"};
+    void (^storeArt)(void) = ^{
+        NSImage *logo = pic(@"lb-logo.png"), *box = pic(@"lb-box-front.jpg");
+        if (logo.size.width > 100) v.logo = logo;
+        if (box.size.width > 100) { v.portrait = ready(box, 1600); v.portraitFx = 0.5; v.portraitFy = 0.30; v.portraitZ = 1.5; }   /* the face, between the box's Blizzard logo and its title */
+        [v setNeedsArt];
+    };
+    storeArt();
+    BOOL (^fetchStore)(void) = ^BOOL {
+        if (getenv("DS_LAUNCHER_OFFLINE") || getenv("DS_NO_DOWNLOADS") || getenv("DS_LAUNCHER_ART")) return NO;
+        __block BOOL got = NO;
+        [store enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *url, BOOL *stop) {
+            for (NSString *d in artDirs) if ([NSFileManager.defaultManager fileExistsAtPath:[d stringByAppendingPathComponent:name]]) return;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0); __block NSData *got1 = nil;
+            [[NSURLSession.sharedSession dataTaskWithRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:url] cachePolicy:NSURLRequestUseProtocolCachePolicy timeoutInterval:20]
+                                           completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                if (!e && [(NSHTTPURLResponse *)r statusCode] == 200 && d.length > 8000) got1 = d; dispatch_semaphore_signal(done); }] resume];
+            dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC));
+            NSBitmapImageRep *rep = got1 ? [NSBitmapImageRep imageRepWithData:got1] : nil;
+            if (rep.pixelsWide < 1000) return;                                   /* (a picture, and a big one) */
+            [NSFileManager.defaultManager createDirectoryAtPath:artHome withIntermediateDirectories:YES attributes:nil error:nil];
+            if ([got1 writeToFile:[artHome stringByAppendingPathComponent:name] atomically:YES]) got = YES;
+        }];
+        return got;
+    };
+    if (shot) { if (fetchStore()) storeArt(); }
+    else dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ if (fetchStore()) on_main(^{ storeArt(); }); });
     if (shot) {   /* development: the window as an image, at twice its size (a Retina display's pixels) */
         if (getenv("DS_LAUNCHER_PAGE") && *getenv("DS_LAUNCHER_PAGE")) { v.open = atoi(getenv("DS_LAUNCHER_PAGE")); v.focus = 0; }
         if (getenv("DS_LAUNCHER_FOCUS")) { v.focus = atoi(getenv("DS_LAUNCHER_FOCUS")); v.keyed = YES; }
