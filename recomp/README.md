@@ -51,6 +51,19 @@ stopped` in the log; one that faults meanwhile ends the process without a report
 fault: the game frees the connections in its own exit code, before ExitProcess. `game_test.py --only tcpexit` quits a host through the game's menus with a
 client still connected.
 
+## The downloaded app
+
+`recomp/setup/make_release.sh <game folder> <tag>` builds "Diablo II.app", `Diablo-II.dmg` and `Diablo-II.zip` in
+`~/ProjectBuilds/<clone's name>/release`. The app holds the runtime, the launch window, the recompiler scripts setup runs
+(`ship_tools.py`) and a toolkit (clang, lld, Python, Capstone: `make_toolkit.sh`); `setup.py` builds the game from the
+player's copy on their Mac, into `~/Games/Diablo II`, and again by itself when an update changes those scripts.
+`check_release.py` fails the release for game code or files, pictures, a binary that needs a newer macOS than 14.0, a file
+that names the Mac it was built on (its home folder, its account), or a part without its license text (`licenses.py`; the
+texts of the toolkit are in `setup/licenses/`). `setup/dev/dropin_test.sh` installs a built app in a scratch home folder
+and starts the game.
+
+`recomp/setup` is shared by the ports and kept here: the others copy it whole, and only their `game.json` differs.
+
 ## Validation
 
 ```sh
