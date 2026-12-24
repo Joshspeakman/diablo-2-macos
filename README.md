@@ -53,7 +53,7 @@ Blizzard's Battle.net itself is not available (see [Playing online](#playing-onl
 
 ## Requirements
 
-- An Apple Silicon Mac (M1 or later) with macOS 13 or later.
+- An Apple Silicon Mac (M1 or later) with macOS 14 or later (built from source, the app also runs on macOS 13).
 - About 4 GB free for the app's copy of the game and the built game code (the copy is an APFS clone: on the same disk
   it takes almost no space).
 - Only to build from source: the Xcode command line tools (`xcode-select --install`, for `clang`, `python3` and git).
@@ -574,7 +574,8 @@ credits: [NOTICE.md](NOTICE.md).
 
 ## License
 
-The code in this repository is under the MIT License: [LICENSE](LICENSE).
+The code in this repository is under the MIT License: [LICENSE](LICENSE). The downloaded app carries the license of
+everything in it: Diablo II menu > **Licenses...** opens the folder.
 
 ## Insert Coin
 
